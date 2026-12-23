@@ -51,9 +51,10 @@ UI (`ui/main_window.py`) не содержит ни одного `udisksctl`/`xd
 ## Сборка локально
 
 ```bash
-# Windows / macOS — самодостаточная pip-сборка:
+# Самодостаточная pip-сборка (так собирает CI на всех трёх платформах):
 pip install -r requirements/build.txt -r requirements/native.txt
-# Linux — PyQt5/libtorrent из системных пакетов, ставим только сборочные:
+# Linux, локально: можно взять PyQt5/libtorrent из системных пакетов — venv от
+# системного python3 с --system-site-packages, ставим только сборочные:
 #   pip install -r requirements/build.txt
 pyinstaller --clean --noconfirm TorFlash.spec
 ```
@@ -62,10 +63,18 @@ pyinstaller --clean --noconfirm TorFlash.spec
 - **macOS** → `dist/TorFlash.app` (+ bare `dist/TorFlash`).
 - **Linux** → `dist/TorFlash` (см. также `scripts/build-appimage.sh`).
 
-`libtorrent` и `PyQt5` ставятся pip-колёсами на Windows/macOS; на Linux в CI они
-берутся из apt (`python3-libtorrent`, `python3-pyqt5`). Если для конкретной версии
-Python нет колеса libtorrent — закрепите версию (например `libtorrent==2.0.11`)
-или поднимите/опустите `python-version`.
+`libtorrent` и `PyQt5` в CI ставятся pip-колёсами на всех трёх платформах
+(`requirements/native.txt`). Системные `python3-libtorrent` / `python3-pyqt5`
+годятся только для локальной сборки системным `python3`: Python из
+`actions/setup-python` их не видит, а PyInstaller отсутствие модуля ошибкой не
+считает. Если для конкретной версии Python нет колеса libtorrent — закрепите
+версию (например `libtorrent==2.0.11`) или поднимите/опустите `python-version`.
+
+После сборки проверьте бинарник: `dist/TorFlash --selftest` (на Windows —
+`dist\TorFlash.exe --selftest selftest.log`, у оконного .exe нет stdout). Команда
+импортирует PyQt5, libtorrent и модули приложения, создаёт `QApplication` и
+сессию libtorrent, не трогая пользовательские данные; код возврата 0 — сборка
+рабочая. CI запускает её на каждом собранном артефакте.
 
 ## CI
 

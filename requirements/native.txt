@@ -1,5 +1,7 @@
-# GUI и libtorrent для самодостаточной pip-сборки (Windows / macOS).
-# На Linux эти пакеты приходят из apt (python3-pyqt5 / python3-libtorrent)
-# через venv с --system-site-packages, поэтому в Linux-сборке файл НЕ нужен.
+# GUI и libtorrent для самодостаточной pip-сборки.
+# В CI используется на всех трёх платформах, включая Linux: системные
+# python3-pyqt5 / python3-libtorrent собраны под системный Python и для Python
+# из setup-python невидимы. Локально на Linux можно обойтись без этого файла:
+# venv с --system-site-packages поверх системного python3 (см. README).
 PyQt5==5.15.11
 libtorrent==2.0.13

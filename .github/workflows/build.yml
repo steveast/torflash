@@ -31,15 +31,28 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # PyQt5 и libtorrent ставятся pip-колёсами (requirements/native.txt), как на
+      # Windows/macOS. apt-пакеты python3-pyqt5/python3-libtorrent собраны под
+      # системный Python 3.10 и для Python из setup-python невидимы: с ними
+      # PyInstaller молча собирал бинарник без Qt и libtorrent (v1.8.0–v1.11.0).
+      # Здесь из apt — только системные библиотеки, от которых зависит Qt-плагин
+      # xcb из колеса (PyInstaller кладёт их в бинарник; чего нет на сборочной
+      # машине, того не будет и у пользователя), и xvfb для проверки запуска.
+      # Список — NEEDED из libqxcb.so / libQt5XcbQpa.so. libwayland-*, libGL и
+      # сам libxcb PyInstaller не бандлит: они берутся из системы пользователя.
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            python3-libtorrent \
-            python3-pyqt5 \
             mkvtoolnix \
             mediainfo \
-            upx-ucl
+            upx-ucl \
+            xvfb \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-render0 libxcb-shape0 libxcb-shm0 \
+            libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 \
+            libx11-xcb1 libxext6 libxkbcommon-x11-0 libxkbcommon0 \
+            libfontconfig1 libfreetype6 libglib2.0-0 libdbus-1-3 libegl1 libgl1
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -48,8 +61,8 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          python -m venv --system-site-packages .build-venv
-          .build-venv/bin/pip install -r requirements/build.txt
+          python -m venv .build-venv
+          .build-venv/bin/pip install -r requirements/build.txt -r requirements/native.txt
 
       - name: Build binary
         run: .build-venv/bin/pyinstaller --clean --noconfirm TorFlash.spec
@@ -57,8 +70,20 @@ jobs:
       - name: Verify binary exists
         run: test -f dist/TorFlash && echo "Build OK — $(du -h dist/TorFlash | cut -f1)"
 
+      # Запускаем то, что соберётся в релиз: --selftest проверяет, что PyQt5,
+      # libtorrent и ресурсы на месте и стартуют (см. src/torflash/selftest.py).
+      # xvfb — чтобы проверился настоящий Qt-плагин xcb, а не offscreen.
+      - name: Smoke-test binary
+        timeout-minutes: 3
+        run: xvfb-run -a dist/TorFlash --selftest
+
       - name: Build AppImage
         run: bash scripts/build-appimage.sh
+
+      # --appimage-extract-and-run: не зависим от FUSE на раннере.
+      - name: Smoke-test AppImage
+        timeout-minutes: 3
+        run: xvfb-run -a dist/TorFlash-x86_64.AppImage --appimage-extract-and-run --selftest
 
       - name: Generate checksums
         run: |
@@ -126,6 +151,21 @@ jobs:
           if (-not (Test-Path dist\TorFlash.exe)) { throw "TorFlash.exe не собран" }
           "Build OK — {0:N1} MB" -f ((Get-Item dist\TorFlash.exe).Length / 1MB)
 
+      # У оконного .exe нет stdout, поэтому отчёт пишется в файл. Start-Process
+      # нужен, чтобы дождаться GUI-процесса и получить его код возврата;
+      # ограничение по времени — на случай, если сборка покажет диалог об ошибке.
+      - name: Smoke-test binary
+        timeout-minutes: 5
+        run: |
+          $p = Start-Process -FilePath dist\TorFlash.exe -ArgumentList '--selftest', 'selftest.log' -PassThru
+          $null = $p.Handle   # без этого ExitCode у -PassThru остаётся пустым
+          if (-not $p.WaitForExit(120000)) {
+            $p.Kill()
+            throw "selftest не завершился за 120 с"
+          }
+          if (Test-Path selftest.log) { Get-Content selftest.log }
+          if ($p.ExitCode -ne 0) { throw "selftest завершился с кодом $($p.ExitCode)" }
+
       - name: Generate checksum
         run: |
           $h = (Get-FileHash dist\TorFlash.exe -Algorithm SHA256).Hash.ToLower()
@@ -173,6 +213,10 @@ jobs:
 
       - name: Build .app bundle
         run: pyinstaller --clean --noconfirm TorFlash.spec
+
+      - name: Smoke-test app
+        timeout-minutes: 3
+        run: dist/TorFlash.app/Contents/MacOS/TorFlash --selftest
 
       - name: Package .app
         run: |
