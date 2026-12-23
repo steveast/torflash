@@ -2,6 +2,25 @@
 
 All notable changes to TorFlash are documented here.
 
+## [1.11.1] — 2026-12-23
+Bugfix: the Linux release binaries could not start.
+- The Linux binaries published for v1.8.0–v1.11.0 — the bare `TorFlash`, the
+  AppImage, and the AUR `torflash-bin` package built from it — were assembled
+  without PyQt5 and libtorrent and exited silently on launch. CI installed both
+  from apt for the system Python while building with a different interpreter,
+  and PyInstaller only warns about a missing module. The Linux build now uses
+  the same pinned pip wheels as Windows and macOS (PyQt5 5.15.11, libtorrent
+  2.0.13), so the binary is self-contained again (about 75 MB instead of 28 MB).
+  **If you have one of the affected builds, download this release by hand** — a
+  binary that cannot start cannot update itself.
+- New `--selftest` flag: imports PyQt5, libtorrent and the application modules,
+  creates a `QApplication` and a libtorrent session, checks the bundled icons
+  and exits non-zero if anything is missing, without touching user data or the
+  network. CI now runs it on every built artifact (Linux binary and AppImage,
+  Windows `.exe`, macOS `.app`) before the release is published.
+- Running from source: icons are found again (`ASSETS_DIR` pointed at a
+  non-existent `src/assets`).
+
 ## [1.11.0] — 2026-06-29
 Save the .torrent file to disk from the detail page.
 - The detail panel gained a **Save .torrent** button alongside Magnet /
