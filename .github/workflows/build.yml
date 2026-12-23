@@ -250,7 +250,12 @@ jobs:
 
   release:
     needs: [test, build, build-windows, build-macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Релиз выходит, если собраны Linux и Windows, при любом исходе macOS.
+    # continue-on-error у build-macos прикрывает только падение джобы: если
+    # GitHub отменяет её, не найдя раннер (так сорвался первый прогон v1.11.1),
+    # без always() релиз и публикация в AUR молча пропускались. Результаты
+    # обязательных джоб проверяются явно — always() отключает неявный success().
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' && needs.build.result == 'success' && needs.build-windows.result == 'success' }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -281,7 +286,10 @@ jobs:
 
   publish-aur:
     needs: [release]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # always() + явная проверка: неявный success() смотрит на всю цепочку
+    # зависимостей, и отменённая build-macos пропустила бы и эту джобу, даже
+    # когда release отработал.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' }}
     # Авто-публикация пакета torflash-bin в AUR. Активна только при заданном
     # secret AUR_SSH_KEY (приватный SSH-ключ, чей публичный добавлен в SSH-ключи
     # аккаунта AUR). Без него джоба — no-op. pkgver и sha256sums выводятся ЗДЕСЬ
