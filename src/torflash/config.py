@@ -8,7 +8,7 @@ from pathlib import Path
 APP_NAME = "TorFlash"
 
 
-APP_VERSION = "1.11.0"
+APP_VERSION = "1.11.1"
 
 
 GITHUB_REPO = "steveast/torflash"
