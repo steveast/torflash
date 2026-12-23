@@ -22,11 +22,12 @@ MINISIGN_PUBKEY = "RWQ36SIbWL6cnKN/xGvXX4TOAD7n1cvJ6lYMA6wEpWQpu6fxvhxwRf7r"
 
 def _assets_dir() -> Path:
     """Папка с иконками и ресурсами. PyInstaller кладёт --add-data в _MEIPASS,
-    при запуске из исходников — ../assets относительно src/."""
+    при запуске из исходников — assets/ в корне репозитория (этот файл лежит в
+    src/torflash/, поэтому поднимаемся на три уровня)."""
     mei = getattr(sys, "_MEIPASS", None)
     if mei:
         return Path(mei)
-    return Path(__file__).resolve().parent.parent / "assets"
+    return Path(__file__).resolve().parent.parent.parent / "assets"
 
 
 ASSETS_DIR = _assets_dir()

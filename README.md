@@ -113,6 +113,7 @@ python3 -m venv --system-site-packages .build-venv
 .build-venv/bin/pip install -r requirements/build.txt
 .build-venv/bin/pyinstaller --clean --noconfirm TorFlash.spec
 # Output: dist/TorFlash
+dist/TorFlash --selftest   # checks that PyQt5, libtorrent and assets made it into the binary
 ```
 
 ## Networking notes

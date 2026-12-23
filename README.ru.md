@@ -113,6 +113,7 @@ python3 -m venv --system-site-packages .build-venv
 .build-venv/bin/pip install -r requirements/build.txt
 .build-venv/bin/pyinstaller --clean --noconfirm TorFlash.spec
 # Готовый бинарник: dist/TorFlash
+dist/TorFlash --selftest   # проверяет, что PyQt5, libtorrent и ресурсы попали в бинарник
 ```
 
 ## Сетевые тонкости

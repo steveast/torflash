@@ -4,6 +4,13 @@
 import sys
 import traceback
 
+# Самопроверка сборки (её запускает CI на готовом бинарнике). Обрабатываем ДО
+# импорта PyQt5/libtorrent: отсутствие любого из них должно попасть в отчёт,
+# а не уронить процесс на импорте. Подробности — torflash/selftest.py.
+if "--selftest" in sys.argv[1:]:
+    from torflash.selftest import run_selftest
+    sys.exit(run_selftest(sys.argv))
+
 # Импортируем libtorrent ДО PyQt5. На Windows PyQt5 бандлит OpenSSL 1.1, а
 # колесо libtorrent линкуется с другим OpenSSL; если Qt загрузит свои DLL
 # первым, создание lt.session() падает с access violation (0xC0000005).
