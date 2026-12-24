@@ -1,5 +1,6 @@
 """TorFlash: копирование фильмов на флешку с разбиением для FAT32 (QThread)."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -13,17 +14,26 @@ from torflash.i18n import _t
 from torflash.helpers import human_bytes, fmt_time, _safe_join, _split_copy_part_name
 
 
+# Сколько байт пишем между fsync. Без них write() уходит в кэш ОС: прогресс
+# добегает до 100% за секунды, а реальная запись на флешку идёт ещё минуты —
+# уже при «Безопасно извлечь», которое из-за этого отваливалось по таймауту.
+SYNC_EVERY = 64 * 1024 * 1024
+
+
 class CopyWorker(QThread):
     progress = pyqtSignal(int, str)
     done = pyqtSignal(list)  # список сообщений (что разбито, что скопировано целиком)
     failed = pyqtSignal(str)
 
-    def __init__(self, src_dir: str, rel_paths: list[str], dst_dir: str, chunk_size: int):
+    def __init__(self, src_dir: str, rel_paths: list[str], dst_dir: str,
+                 chunk_size: "int | None"):
+        """chunk_size — предел размера файла на носителе (FAT32: 3.9 ГиБ);
+        0 или None — ФС без такого лимита (exFAT, NTFS, ext4), не режем."""
         super().__init__()
         self.src_dir = src_dir
         self.rel_paths = rel_paths
         self.dst_dir = dst_dir
-        self.chunk_size = chunk_size
+        self.chunk_size = chunk_size if chunk_size and chunk_size > 0 else None
         self._cancel = False
 
     def cancel(self):
@@ -52,8 +62,9 @@ class CopyWorker(QThread):
                     continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 size = src.stat().st_size
+                fits = self.chunk_size is None or size <= self.chunk_size
                 # Incremental: skip files already on destination with same size
-                if size <= self.chunk_size and dst.exists() and dst.stat().st_size == size:
+                if fits and dst.exists() and dst.stat().st_size == size:
                     copied += size
                     report.append(f"≡ {rel} ({human_bytes(size)}) — {_t('уже на флешке')}")
                     self.progress.emit(
@@ -61,9 +72,10 @@ class CopyWorker(QThread):
                         self._stat_line(copied, f"{_t('пропускаю')} {rel.name}"),
                     )
                     continue
-                if size <= self.chunk_size:
+                if fits:
                     copied = self._stream_copy(src, dst, copied, total_bytes, f"{_t('копирую')} {rel.name}")
-                    report.append(f"✓ {rel} ({human_bytes(size)})")
+                    if not self._cancel:
+                        report.append(f"✓ {rel} ({human_bytes(size)})")
                 elif src.suffix.lower() == ".mkv" and has_mkvmerge:
                     parts = self._mkvmerge_split(src, dst, copied, total_bytes)
                     copied += size
@@ -85,18 +97,34 @@ class CopyWorker(QThread):
             print(f"[copy] CRASH\n{traceback.format_exc()}", flush=True)
             self.failed.emit(_t("Ошибка: {}").format(e))
 
+    @staticmethod
+    def _fsync(fobj) -> None:
+        """Дожидается физической записи. Ошибку fsync не глотаем: это и есть
+        «флешку выдернули» или «носитель умер»."""
+        fobj.flush()
+        os.fsync(fobj.fileno())
+
     def _stream_copy(self, src: Path, dst: Path, copied: int, total: int, label: str) -> int:
         buf_size = 4 * 1024 * 1024
+        unsynced = 0
         with open(src, "rb") as fin, open(dst, "wb") as fout:
-            while True:
-                if self._cancel:
-                    return copied
+            while not self._cancel:
                 buf = fin.read(buf_size)
                 if not buf:
                     break
                 fout.write(buf)
                 copied += len(buf)
+                unsynced += len(buf)
+                if unsynced >= SYNC_EVERY:
+                    self._fsync(fout)
+                    unsynced = 0
                 self.progress.emit(int(copied * 100 / total), self._stat_line(copied, label))
+            if not self._cancel:
+                self._fsync(fout)
+        if self._cancel:
+            # Недописанный файл на флешке — мусор, который телевизор покажет
+            # как битый фильм.
+            dst.unlink(missing_ok=True)
         return copied
 
     def _stat_line(self, copied: int, label: str) -> str:
@@ -142,10 +170,23 @@ class CopyWorker(QThread):
                     self._stat_line(int(global_done), f"mkvmerge {src.name} {local_pct}%"),
                 )
         proc.wait()
+        produced = sorted(dst.parent.glob(f"{dst.stem}-*{dst.suffix}"))
+        if self._cancel:
+            # Отмена — не ошибка: terminate() даёт код -15, который раньше
+            # показывался как «Ошибка ввода-вывода: mkvmerge exit -15».
+            for part in produced:
+                part.unlink(missing_ok=True)
+            return 0
         if proc.returncode not in (0, 1):  # 1 = warnings, still produces output
             raise OSError(f"mkvmerge exit {proc.returncode}")
-        # Подсчёт получившихся частей
-        produced = sorted(dst.parent.glob(f"{dst.stem}-*{dst.suffix}"))
+        # mkvmerge пишет сам — сбрасываем его части на носитель отдельно.
+        for part in produced:
+            self.progress.emit(
+                int((copied + src_size) * 100 / total) if total else 100,
+                self._stat_line(copied + src_size, f"{_t('записываю на носитель')} {part.name}"),
+            )
+            with open(part, "rb+") as f:
+                self._fsync(f)
         return len(produced)
 
     def _split_copy(self, src: Path, dst: Path, copied: int, total: int) -> int:
@@ -160,16 +201,21 @@ class CopyWorker(QThread):
                 part_name = _split_copy_part_name(stem, ext, part_idx)
                 part_path = dst.with_name(part_name)
                 written = 0
+                unsynced = 0
                 with open(part_path, "wb") as fout:
                     while written < self.chunk_size:
                         if self._cancel:
-                            return part_idx
+                            break
                         to_read = min(buf_size, self.chunk_size - written)
                         buf = fin.read(to_read)
                         if not buf:
                             break
                         fout.write(buf)
                         written += len(buf)
+                        unsynced += len(buf)
+                        if unsynced >= SYNC_EVERY:
+                            self._fsync(fout)
+                            unsynced = 0
                         copied_now = copied + part_idx * self.chunk_size + written
                         self.progress.emit(
                             int(copied_now * 100 / total),
@@ -178,6 +224,11 @@ class CopyWorker(QThread):
                                 f"{_t('режу')} {dst.name} · {_t('часть')} {part_idx + 1}",
                             ),
                         )
+                    if not self._cancel and written:
+                        self._fsync(fout)
+                if self._cancel:
+                    part_path.unlink(missing_ok=True)  # недописанная часть
+                    return part_idx
                 if written == 0:
                     part_path.unlink(missing_ok=True)
                     break

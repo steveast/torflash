@@ -106,6 +106,19 @@ class DownloadWorker(QThread):
                     print(f"[DL] {line}", flush=True)
                 if s.is_seeding or s.progress >= 1.0:
                     break
+                err = self.seed.torrent_error(self.info_hash)
+                if err:
+                    # Текст приходит алертом, который UI разбирает раз в 1.5 с —
+                    # даём ему дойти, чтобы показать причину, а не общую фразу.
+                    time.sleep(2)
+                    err = self.seed.torrent_error(self.info_hash) or err
+                    print(f"[DL] torrent error, giving up: {err}", flush=True)
+                    # Торрент и скачанное не трогаем: он остаётся в «Моей
+                    # раздаче», оттуда его можно возобновить.
+                    self.failed.emit(
+                        _t("{}. Закачка остановлена — устраните причину и нажмите «Возобновить» во вкладке «Моя раздача».").format(err)
+                    )
+                    return
                 time.sleep(1)
                 tick += 1
 

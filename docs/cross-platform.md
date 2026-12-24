@@ -12,7 +12,7 @@ Windows и macOS добавлена через платформенный сло
 
 | Файл | ОС | Технологии |
 |---|---|---|
-| `platform/linux.py` | Linux | `udisksctl`, `findmnt`, `lsblk`, `lsof`, `xdg-open`, XDG autostart |
+| `platform/linux.py` | Linux | `udisksctl`, UDisks2 по D-Bus (QtDBus, запасной путь — `gdbus`), `findmnt`, `lsblk`, `lsof`, `xdg-open`, XDG autostart |
 | `platform/windows.py` | Windows | Win32 через `ctypes`, PowerShell `Format-Volume`, реестр `HKCU\…\Run` |
 | `platform/macos.py` | macOS | `diskutil`, `open`, LaunchAgent |
 
@@ -31,12 +31,12 @@ UI (`ui/main_window.py`) не содержит ни одного `udisksctl`/`xd
 
 | Возможность | Linux | Windows | macOS |
 |---|---|---|---|
-| Поиск флешки | `/run/media/<user>/*` | removable-диски (DRIVE_REMOVABLE) | `/Volumes/*` (External/Removable) |
-| Форматирование FAT32 | `udisksctl format vfat` | `Format-Volume -FileSystem FAT32` | `diskutil eraseVolume MS-DOS FAT32` |
+| Поиск флешки | `/run/media/<user>/*` и `/media/<user>/*`, только съёмные/hotplug-устройства (`lsblk`) | removable-диски (DRIVE_REMOVABLE) | `/Volumes/*` (External/Removable) |
+| Форматирование FAT32 | D-Bus `org.freedesktop.UDisks2.Block.Format` (у `udisksctl` команды format нет) | `Format-Volume -FileSystem FAT32` | `diskutil eraseVolume MS-DOS FAT32` |
 | Безопасное извлечение | unmount + power-off | FSCTL_LOCK/DISMOUNT + IOCTL_STORAGE_EJECT_MEDIA | `diskutil eject` |
 | Открыть в проводнике | `xdg-open` | `os.startfile` | `open` |
 | Автозапуск | `~/.config/autostart/*.desktop` | реестр `HKCU\…\Run` | LaunchAgent `~/Library/LaunchAgents` |
-| Самообновление | `os.replace` + `execv` | отложенный `.bat` (ждёт PID → move → restart) | `os.replace` + `execv` (только bare-binary) |
+| Самообновление | `os.replace` + `execv` с `PYINSTALLER_RESET_ENVIRONMENT=1` | отложенный `.bat` (ждёт PID → move → restart; пути передаются через окружение) | `os.replace` + `execv` (только bare-binary) |
 | Каталог данных | `$XDG_DATA_HOME/TorFlash` | `%LOCALAPPDATA%\TorFlash` | `~/Library/Application Support/TorFlash` |
 
 ### Граничные особенности (graceful degrade)

@@ -2,6 +2,60 @@
 
 All notable changes to TorFlash are documented here.
 
+## [Unreleased]
+Bugfixes from a full review of the app.
+
+Flash drive
+- **Format** works on Linux: it called `udisksctl format`, a command that does
+  not exist, so the drive was unmounted and left that way. Formatting now goes
+  through the UDisks2 D-Bus API (`Block.Format`); if it fails, the volume is
+  mounted back. The volume label is reduced to what FAT32 accepts.
+- **Safe eject** no longer fails after a large copy. The copier now flushes data
+  to the drive as it goes (progress reflects what is really written), and eject
+  and format run in the background with generous timeouts instead of freezing
+  the window behind a 15-second `sync`.
+- Drives are also found under `/media/$USER` (Ubuntu, Debian, Mint), and only
+  removable or hot-plugged devices count: an internal disk mounted from the
+  file manager is no longer treated as "the flash drive".
+- Files are split at 3.9 GiB only on FAT32; exFAT and NTFS drives get them whole.
+- The automatic copy from the library no longer restarts every two seconds
+  after "Cancel" or an error such as a full drive, and a finished download can
+  no longer start two copy threads for the same torrent. A failed copy is
+  retried when the drive is re-plugged, space is freed, or "To flash drive" is
+  pressed again. Cancelling leaves no half-written file behind.
+- If the drive was ejected while the download was running, nothing is "copied"
+  into `~/Storage`; the copy waits for the drive.
+
+Downloads
+- **Pause** stays paused (libtorrent's queue manager used to resume the torrent
+  within 30 seconds) and works on libtorrent 2.1; it survives a restart.
+- A disk error (full disk, no write permission) stops the download with a
+  message instead of leaving it spinning forever; "Resume" continues it.
+- SOCKS proxies work: PySocks is now bundled (`socks5://…` used to fail every
+  request with "Missing dependencies for SOCKS support").
+
+Interface
+- Errors and confirmation hints are shown above the tabs. They used to live in
+  the result card of the Search tab, so nothing was visible from the Flash tab
+  or when a search returned no results. Click the banner to dismiss it.
+- Without a system tray (GNOME), closing the window quits the app instead of
+  leaving an invisible process that blocked the next start, and an available
+  update no longer crashes its own notification. Settings gained a
+  "Check for update / Install update" button; with "minimize to tray" switched
+  off, closing the window now quits.
+
+Platform
+- Windows: `library.json` is read as UTF-8 (a Cyrillic title could prevent
+  the app from starting), and the update helper no longer breaks on a
+  non-ASCII install path.
+- Self-update restarts cleanly on Linux: the restarted binary no longer runs
+  on the previous version's unpacked libraries until the next manual restart.
+  The same PyInstaller environment reset is applied to the Windows helper.
+- System tools started by the Linux binary (`udisksctl`, `mkvmerge`,
+  `xdg-open`, `notify-send`) no longer inherit the bundle's library path, which
+  could make them fail to start on a distribution newer than the build host.
+- `--selftest` also checks SOCKS support and, on Linux, QtDBus.
+
 ## [1.11.1] — 2026-12-23
 Bugfix: the Linux release binaries could not start.
 - The Linux binaries published for v1.8.0–v1.11.0 — the bare `TorFlash`, the

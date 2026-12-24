@@ -4,9 +4,12 @@
 библиотеки и дисплей; их гоняет CI на собранном бинарнике."""
 
 import ast
+import sys
 from pathlib import Path
 
-from torflash.selftest import _report_path, run_checks, run_selftest
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from torflash.selftest import _report_path, run_checks, run_selftest  # noqa: E402
 
 ENTRY = Path(__file__).resolve().parent.parent / "src" / "rutor_search.py"
 
@@ -76,3 +79,39 @@ class TestEntryPointOrder:
         )
         first_native_at = next(i for i, node in enumerate(body) if imports_native(node))
         assert selftest_at < first_native_at
+
+
+class TestChildEnvironment:
+    def test_leaked_bundle_path_fails_the_check(self, monkeypatch):
+        import pytest
+        from torflash import selftest
+        monkeypatch.setattr(sys, "_MEIPASS", "/tmp/_MEIabc", raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEIabc:/opt/x")
+        with pytest.raises(RuntimeError, match="LD_LIBRARY_PATH"):
+            selftest._check_child_environment()
+
+    def test_cleaned_environment_passes(self, monkeypatch):
+        from torflash import selftest
+        monkeypatch.setattr(sys, "_MEIPASS", "/tmp/_MEIabc", raising=False)
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/x")
+        assert "not leaked" in selftest._check_child_environment()
+
+    def test_source_run_has_nothing_to_clean(self, monkeypatch):
+        from torflash import selftest
+        monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+        assert "not a bundle" in selftest._check_child_environment()
+
+    def test_entry_point_cleans_before_the_selftest_branch(self):
+        """Иначе самопроверка увидела бы ещё не вычищенное окружение."""
+        body = ast.parse(ENTRY.read_text(encoding="utf-8")).body
+        cleaned_at = next(
+            i for i, node in enumerate(body)
+            if isinstance(node, ast.Expr) and "restore_system_library_path" in ast.unparse(node)
+        )
+        selftest_at = next(
+            i for i, node in enumerate(body)
+            if isinstance(node, ast.If) and "--selftest" in ast.unparse(node.test)
+        )
+        assert cleaned_at < selftest_at

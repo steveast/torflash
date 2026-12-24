@@ -245,6 +245,59 @@ class WindowsBackend(PlatformBackend):
     def update_artifact_name(self) -> str:
         return "TorFlash.exe.new"
 
+    @staticmethod
+    def _update_bat(pid: int) -> str:
+        """Текст .bat-хелпера обновления — чистый ASCII.
+
+        Пути в него не подставляются, а берутся из переменных окружения
+        (%TORFLASH_UPD_*%): cmd читает .bat в OEM-кодировке, и путь с
+        кириллицей (C:\\Users\\Иван\\…) раньше либо ронял запись файла с
+        UnicodeEncodeError, либо искажался бы. Переменные окружения в Windows
+        хранятся в UTF-16 и подставляются без перекодирования; заодно путь с
+        символом % больше не раскрывается повторно."""
+        return (
+            "@echo off\r\n"
+            "setlocal enableextensions\r\n"
+            # ждём выхода нашего PID, но не дольше ~60 с (60 × ~1 с).
+            "set WAIT=0\r\n"
+            ":wait\r\n"
+            f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul || goto gone\r\n'
+            "set /a WAIT+=1\r\n"
+            f'if %WAIT% GEQ 60 (echo update aborted: pid {pid} still running > "%TORFLASH_UPD_LOG%" '
+            '& del "%~f0" & exit /b)\r\n'
+            "ping -n 2 127.0.0.1 >nul & goto wait\r\n"
+            ":gone\r\n"
+            # move с ретраями: exe мог ещё не успеть отпустить файл.
+            "set MOVE=0\r\n"
+            ":domove\r\n"
+            'move /Y "%TORFLASH_UPD_NEW%" "%TORFLASH_UPD_EXE%" >nul 2>&1 && goto launch\r\n'
+            "set /a MOVE+=1\r\n"
+            'if %MOVE% GEQ 10 (echo update failed: cannot replace the executable > "%TORFLASH_UPD_LOG%" '
+            '& start "" "%TORFLASH_UPD_EXE%" %TORFLASH_UPD_ARGS% & del "%~f0" & exit /b)\r\n'
+            "ping -n 2 127.0.0.1 >nul & goto domove\r\n"
+            ":launch\r\n"
+            'start "" "%TORFLASH_UPD_EXE%" %TORFLASH_UPD_ARGS%\r\n'
+            'del "%~f0"\r\n'
+        )
+
+    @staticmethod
+    def _update_env(environ, new_path: str, current_exe: str,
+                    argv: "list[str]") -> "dict[str, str]":
+        """Окружение .bat-хелпера: пути обновления + сброс окружения PyInstaller.
+
+        Без PYINSTALLER_RESET_ENVIRONMENT перезапущенный .exe наследует
+        _PYI_*-переменные старого процесса, считает себя его дочерним и ищет
+        библиотеки в уже удалённом временном каталоге."""
+        env = dict(environ)
+        env.update({
+            "TORFLASH_UPD_NEW": new_path,
+            "TORFLASH_UPD_EXE": current_exe,
+            "TORFLASH_UPD_LOG": f"{new_path}.log",
+            "TORFLASH_UPD_ARGS": " ".join(f'"{a}"' for a in argv),
+            "PYINSTALLER_RESET_ENVIRONMENT": "1",
+        })
+        return env
+
     def install_update(self, new_path: str, current_exe: str,
                        argv: "list[str]") -> None:
         import subprocess
@@ -253,38 +306,12 @@ class WindowsBackend(PlatformBackend):
         # .bat-хелпер: он ждёт выхода нашего PID, делает move и перезапуск.
         # Все ожидания ограничены по времени, а провал move фиксируется в
         # <new>.log (а не глотается >nul), чтобы обновление не «терялось молча».
-        pid = os.getpid()
-        extra = " ".join(f'"{a}"' for a in argv)
-        log_path = f"{new_path}.log"
-        bat = (
-            "@echo off\r\n"
-            "setlocal enableextensions\r\n"
-            # ждём выхода нашего PID, но не дольше ~60 с (60 × ~1 с).
-            "set WAIT=0\r\n"
-            ":wait\r\n"
-            f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul || goto gone\r\n'
-            "set /a WAIT+=1\r\n"
-            f'if %WAIT% GEQ 60 (echo update aborted: pid {pid} still running > "{log_path}" '
-            '& del "%~f0" & exit /b)\r\n'
-            "ping -n 2 127.0.0.1 >nul & goto wait\r\n"
-            ":gone\r\n"
-            # move с ретраями: exe мог ещё не успеть отпустить файл.
-            "set MOVE=0\r\n"
-            ":domove\r\n"
-            f'move /Y "{new_path}" "{current_exe}" >nul 2>&1 && goto launch\r\n'
-            "set /a MOVE+=1\r\n"
-            f'if %MOVE% GEQ 10 (echo update failed: cannot replace "{current_exe}" > "{log_path}" '
-            f'& start "" "{current_exe}" {extra} & del "%~f0" & exit /b)\r\n'
-            "ping -n 2 127.0.0.1 >nul & goto domove\r\n"
-            ":launch\r\n"
-            f'start "" "{current_exe}" {extra}\r\n'
-            'del "%~f0"\r\n'
-        )
         bat_path = Path(new_path).with_suffix(".bat")
-        bat_path.write_text(bat, encoding="ascii")
+        bat_path.write_text(self._update_bat(os.getpid()), encoding="ascii")
         subprocess.Popen(
             ["cmd", "/c", str(bat_path)],
             creationflags=DETACHED_PROCESS | CREATE_NO_WINDOW,
             close_fds=True,
+            env=self._update_env(os.environ, new_path, current_exe, argv),
         )
         # Возвращаемся: вызывающий обязан немедленно завершить приложение.

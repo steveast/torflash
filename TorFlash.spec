@@ -22,6 +22,7 @@ hiddenimports = [
     'torflash.session', 'torflash.session.seed_session', 'torflash.session.download_worker',
     'torflash.workers', 'torflash.workers.copy_worker', 'torflash.workers.search_worker',
     'torflash.workers.meta_fetcher', 'torflash.workers.poster_fetcher',
+    'torflash.workers.flash_op_worker', 'torflash.workers.torrent_file_fetcher',
     'torflash.update', 'torflash.update.checker', 'torflash.update.downloader',
     'torflash.update.signature',
     'torflash.widgets', 'torflash.widgets.speed_graph', 'torflash.widgets.sortable_item',
@@ -32,7 +33,12 @@ hiddenimports = [
     # (по sys.platform) — статический анализ PyInstaller их не находит.
     'torflash.platform', 'torflash.platform.base', 'torflash.platform.linux',
     'torflash.platform.windows', 'torflash.platform.macos',
+    # SOCKS-прокси: requests/urllib3 подключают PySocks лениво, по схеме URL.
+    'socks', 'sockshandler',
 ]
+# Форматирование флешки на Linux идёт через D-Bus (UDisks2 Block.Format).
+if sys.platform.startswith('linux'):
+    hiddenimports.append('PyQt5.QtDBus')
 tmp_ret = collect_all('requests')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 # cryptography — для проверки minisign-подписи обновлений (ленивый импорт в

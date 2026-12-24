@@ -4,6 +4,15 @@
 import sys
 import traceback
 
+# Сборка PyInstaller оставляет в окружении LD_LIBRARY_PATH на свой временный
+# каталог — его унаследовали бы udisksctl, mkvmerge, xdg-open и notify-send и
+# подхватили бы наши (более старые) libstdc++/glib вместо системных. Чистим до
+# первого запуска дочернего процесса; самому приложению переменная не нужна.
+# (helpers — чистый Python, поэтому импорт стоит даже раньше самопроверки.)
+from torflash.helpers import restore_system_library_path
+
+restore_system_library_path()
+
 # Самопроверка сборки (её запускает CI на готовом бинарнике). Обрабатываем ДО
 # импорта PyQt5/libtorrent: отсутствие любого из них должно попасть в отчёт,
 # а не уронить процесс на импорте. Подробности — torflash/selftest.py.
@@ -75,7 +84,9 @@ def main():
         "--hidden" in sys.argv
         or w.settings.value("start_hidden", False, type=bool)
     )
-    if not start_hidden:
+    # Скрытый старт имеет смысл только со значком в трее: без него окно было
+    # бы нечем открыть, а процесс — нечем завершить.
+    if not start_hidden or w.tray is None:
         w.show()
     sys.exit(app.exec_())
 

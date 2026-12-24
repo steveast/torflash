@@ -237,7 +237,6 @@ _EN: dict[str, str] = {
     "пик: {}/с": "peak: {}/s",
     # -- updater --
     "Проверяю обновление…": "Checking for updates\u2026",
-    "Доступна версия v{} (сейчас v{}). Нажмите ⏏ для обновления → автозамена бинарника и перезапуск.": "Version v{} available (current v{}). Click \u23cf to update \u2192 binary auto-replace and restart.",
     "Доступна версия v{}. Кликните в меню «Установить обновление».": "Version v{} available. Click Install update in menu.",
     "Установить обновление v{}": "Install update v{}",
     "Запущена python-версия — обновление возможно только для бинарника. Запустите через ярлык TorFlash и попробуйте снова.": "Running Python version \u2014 update only works for the binary. Launch via TorFlash shortcut and try again.",
@@ -284,6 +283,21 @@ _EN: dict[str, str] = {
     "Сеть: {}": "Network: {}",
     "Ответ GitHub: {}": "GitHub response: {}",
     "Запись на диск: {}": "Disk write: {}",
+    # -- flash copy / eject / format (v1.11.2) --
+    "Нажмите, чтобы скрыть": "Click to dismiss",
+    "Форматирование…": "Formatting…",
+    "Монтирование…": "Mounting…",
+    "записываю на носитель": "flushing to the drive",
+    "Загрузка завершена, но флешка не подключена — скопируем, когда она появится.": "Download finished, but the flash drive is not connected — it will be copied once the drive appears.",
+    "Не удалось скопировать на флешку «{}»: {}": "Failed to copy “{}” to the flash drive: {}",
+    "Повторить — кнопкой «На флешку» во вкладке «Моя раздача».": "To retry, use the “To flash drive” button on the Library tab.",
+    # -- pause / torrent errors --
+    "пауза": "paused",
+    "ошибка записи на диск": "disk write error",
+    "{}. Закачка остановлена — устраните причину и нажмите «Возобновить» во вкладке «Моя раздача».": "{}. The download has stopped — fix the cause and press “Resume” on the Library tab.",
+    # -- tray / updates --
+    "Системный трей недоступен — при закрытии окна приложение завершается": "No system tray available — closing the window quits the application",
+    "Доступна версия v{} (сейчас v{}). Установить: «Настройки» → «Установить обновление» или меню значка в трее. Бинарник заменится, приложение перезапустится.": "Version v{} is available (current v{}). To install: Settings → “Install update”, or the tray icon menu. The binary will be replaced and the app restarted.",
     # -- misc --
     "Готово": "Done",
     "ошибка": "error",

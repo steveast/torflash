@@ -1,8 +1,32 @@
 """TorFlash: чистые помощники (форматирование, пути, парсинг) без Qt."""
 
+import json
+import locale
 import os
 import re
 from pathlib import Path
+
+
+def read_json_file(path) -> "dict | list | None":
+    """JSON из файла; None, если файла нет или он не читается.
+
+    Пишем мы всегда в UTF-8, значит и читать надо в UTF-8: read_text() без
+    encoding на Windows берёт кодировку локали (cp1251), и кириллица в названии
+    раздачи либо роняла запуск с UnicodeDecodeError, либо превращалась в
+    кракозябры. Файл, записанный старой версией в кодировке локали, читаем ею
+    же — второй попыткой."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    for encoding in ("utf-8", locale.getpreferredencoding(False)):
+        try:
+            return json.loads(raw.decode(encoding))
+        except (UnicodeDecodeError, LookupError):
+            continue
+        except ValueError:
+            return None
+    return None
 
 
 def human_bytes(n: float) -> str:
@@ -89,14 +113,123 @@ def _safe_join(root, rel) -> "Path | None":
     return dst
 
 
-def detect_flash_mount(base: "str | None" = None) -> str | None:
-    base_path = Path(base) if base is not None else Path(f"/run/media/{_current_user()}")
-    if not base_path.exists():
+def user_mount_dirs(bases: "list[str] | None" = None) -> list[str]:
+    """Каталоги, куда udisks2 монтирует тома пользователя и куда можно писать.
+
+    /run/media/<user> — Arch, Fedora, openSUSE; /media/<user> — Debian, Ubuntu,
+    Mint. Отсортировано, чтобы выбор был стабильным между вызовами."""
+    if bases is None:
+        user = _current_user()
+        bases = [f"/run/media/{user}", f"/media/{user}"] if user else []
+    found: list[str] = []
+    for base in bases:
+        try:
+            children = sorted(Path(base).iterdir())
+        except OSError:
+            continue
+        for child in children:
+            try:
+                if child.is_dir() and os.access(child, os.W_OK):
+                    found.append(str(child))
+            except OSError:
+                continue
+    return found
+
+
+def _lsblk_flag(value) -> bool:
+    """lsblk -J отдаёт флаги как true/false (новые util-linux) или "1"/"0"."""
+    if isinstance(value, str):
+        return value.strip() in ("1", "true")
+    return bool(value)
+
+
+def removable_mounts(lsblk: dict) -> dict[str, int]:
+    """Разбор `lsblk -J -o NAME,MOUNTPOINT,RM,HOTPLUG`: точка монтирования → ранг.
+
+    0 — съёмный носитель (RM: флешка, SD-карта), 1 — только hotplug (внешний
+    USB-диск). Тома на несъёмных внутренних дисках в результат не попадают:
+    это не флешка, даже если том смонтирован под /run/media/<user> файловым
+    менеджером. Флаги наследуются вниз по дереву, чтобы LUKS-том на флешке
+    (dm-устройство без своих флагов) тоже считался съёмным."""
+    result: dict[str, int] = {}
+
+    def walk(node: dict, rm: bool, hotplug: bool):
+        rm = rm or _lsblk_flag(node.get("rm"))
+        hotplug = hotplug or _lsblk_flag(node.get("hotplug"))
+        mounts = node.get("mountpoints")
+        if mounts is None:
+            mounts = [node.get("mountpoint")]
+        if rm or hotplug:
+            for mount in mounts:
+                if mount and mount.startswith("/"):
+                    rank = 0 if rm else 1
+                    result[mount] = min(rank, result.get(mount, rank))
+        for child in node.get("children") or []:
+            walk(child, rm, hotplug)
+
+    for dev in lsblk.get("blockdevices") or []:
+        walk(dev, False, False)
+    return result
+
+
+def pick_flash_mount(candidates: list[str], removable: "dict[str, int] | None") -> "str | None":
+    """Выбор флешки среди смонтированных пользователем томов.
+
+    removable — результат removable_mounts() или None, если lsblk недоступен;
+    тогда берём первый том, как делали раньше (лучше, чем не найти флешку)."""
+    if not candidates:
         return None
-    for child in base_path.iterdir():
-        if child.is_dir() and os.access(child, os.W_OK):
-            return str(child)
-    return None
+    if removable is None:
+        return candidates[0]
+    ranked = sorted((removable[m], m) for m in candidates if m in removable)
+    return ranked[0][1] if ranked else None
+
+
+def needs_fat32_split(fstype: str) -> bool:
+    """Действует ли на ФС лимит FAT32 в 4 ГиБ на файл.
+
+    Неизвестная ФС ('') считается FAT32: лишняя резка безвредна, а целый файл
+    больше 4 ГиБ на FAT просто не запишется. Значения приходят от бэкендов:
+    vfat (Linux), FAT32/FAT (Windows), msdos / «MS-DOS FAT32» (macOS)."""
+    fs = (fstype or "").strip().lower()
+    if not fs:
+        return True
+    return fs in ("vfat", "msdos", "msdosfs") or fs.startswith("fat") or "ms-dos" in fs
+
+
+def fat32_label(label: str, default: str = "FLASH") -> str:
+    """Метка тома, которую примет любой форматтер FAT32: латиница, цифры,
+    пробел, «_» и «-», верхний регистр, не длиннее 11 символов. Кириллица и
+    метки длиннее (exFAT/NTFS допускают больше) иначе роняют форматирование."""
+    cleaned = re.sub(r"[^A-Za-z0-9 _-]", "", label or "").strip().upper()[:11].strip()
+    return cleaned or default
+
+
+def restore_system_library_path(environ=None, frozen: "bool | None" = None) -> bool:
+    """Убирает из окружения путь к библиотекам PyInstaller-сборки.
+
+    Загрузчик onefile-бинарника выставляет LD_LIBRARY_PATH на временный каталог
+    с упакованными библиотеками, и его наследует каждый дочерний процесс. В
+    сборке из CI там лежат libstdc++, glib и openssl с Ubuntu 22.04, поэтому
+    системные udisksctl, mkvmerge, xdg-open и notify-send на более новом
+    дистрибутиве подхватывают старые версии и не запускаются. Самому процессу
+    переменная уже не нужна: динамический загрузчик читает её один раз на
+    старте. Возвращает True, если окружение изменено."""
+    import sys
+
+    env = os.environ if environ is None else environ
+    if frozen is None:
+        frozen = bool(getattr(sys, "frozen", False)) and sys.platform.startswith("linux")
+    if not frozen:
+        return False
+    original = env.get("LD_LIBRARY_PATH_ORIG")
+    if original:
+        env["LD_LIBRARY_PATH"] = original
+    elif "LD_LIBRARY_PATH" in env:
+        del env["LD_LIBRARY_PATH"]
+    else:
+        return False
+    return True
 
 
 PART_SUFFIX_RE = re.compile(r"(-\d{3}|\.part\d{3}|\.\d{1,2})$")

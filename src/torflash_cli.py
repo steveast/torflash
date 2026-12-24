@@ -18,7 +18,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from torflash.config import EXTRA_TRACKERS, HEADERS  # noqa: E402
-from torflash.helpers import _safe_join  # noqa: E402
+from torflash.helpers import _safe_join, read_json_file  # noqa: E402
 from torflash.providers import get_provider  # noqa: E402
 
 LIBRARY_DIR = Path.home() / ".local" / "share" / "TorFlash"
@@ -39,18 +39,14 @@ def human_bytes(n: float) -> str:
 
 
 def load_library() -> dict:
-    if LIBRARY_FILE.exists():
-        try:
-            return json.loads(LIBRARY_FILE.read_text())
-        except (json.JSONDecodeError, OSError):
-            return {}
-    return {}
+    data = read_json_file(LIBRARY_FILE)
+    return data if isinstance(data, dict) else {}
 
 
 def save_library(lib: dict) -> None:
     LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
     tmp = LIBRARY_FILE.with_name(LIBRARY_FILE.name + ".tmp")
-    tmp.write_text(json.dumps(lib, ensure_ascii=False, indent=2))
+    tmp.write_text(json.dumps(lib, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, LIBRARY_FILE)
 
 

@@ -16,7 +16,7 @@ from torflash.config import (
     DEFAULT_LISTEN_PORT, LISTEN_PORT_SPAN,
 )
 from torflash.i18n import _t, DL_STATES
-from torflash.helpers import _safe_join
+from torflash.helpers import _safe_join, read_json_file
 
 
 def _port_available(port: int) -> bool:
@@ -105,16 +105,15 @@ class SeedSession:
         })
         print(f"[seed] listening on {self.ses.listen_port()}", flush=True)
         self.handles: dict = {}
+        # Текст последней дисковой ошибки по торренту (из file_error_alert):
+        # в статусе libtorrent её нет, там только флаг upload_mode.
+        self._errors: dict[str, str] = {}
         self.library: dict = self._load_library()
         self._restore_torrents()
 
     def _load_library(self) -> dict:
-        if LIBRARY_FILE.exists():
-            try:
-                return json.loads(LIBRARY_FILE.read_text())
-            except (json.JSONDecodeError, OSError):
-                return {}
-        return {}
+        data = read_json_file(LIBRARY_FILE)
+        return data if isinstance(data, dict) else {}
 
     @staticmethod
     def _atomic_write(path: Path, text: str):
@@ -186,6 +185,11 @@ class SeedSession:
                     params = self.lt.parse_magnet_uri(meta.get("magnet", ""))
                     params.save_path = meta.get("save_path", str(STORAGE_DEFAULT))
                 params.trackers = list({*(params.trackers or []), *EXTRA_TRACKERS})
+                if meta.get("paused"):
+                    # Пауза пользователя переживает перезапуск, даже если
+                    # resume-файла нет и торрент поднят из .torrent/magnet.
+                    tf = self.lt.torrent_flags
+                    params.flags = (params.flags & ~tf.auto_managed) | tf.paused
                 handle = self.ses.add_torrent(params)
                 self.handles[hid] = handle
                 print(
@@ -266,6 +270,7 @@ class SeedSession:
         with self._lock:
             h = self.handles.pop(info_hash, None)
             meta = self.library.pop(info_hash, None)
+        self._errors.pop(info_hash, None)
         if h:
             try:
                 self.ses.remove_torrent(h, 1 if delete_files else 0)
@@ -294,6 +299,89 @@ class SeedSession:
         (RESUME_DIR / f"{info_hash}.dat").unlink(missing_ok=True)
         self._save_library()
 
+    # --- пауза и ошибки ---
+
+    def _user_paused(self, flags) -> bool:
+        """Пауза, поставленная пользователем. Просто флаг paused не годится:
+        его же libtorrent ставит торрентам в очереди (paused + auto_managed)."""
+        tf = self.lt.torrent_flags
+        return bool(flags & tf.paused) and not bool(flags & tf.auto_managed)
+
+    def _status_error(self, info_hash: str, s) -> str:
+        """Ошибка, из-за которой торрент не качается ('' — всё в порядке).
+
+        Ошибка записи (диск полон, нет прав) в errc не попадает: libtorrent
+        переводит торрент в upload_mode и молча повторяет раз в 10 минут."""
+        tf = self.lt.torrent_flags
+        if s.errc.value() != 0:
+            return self._errors.get(info_hash) or s.errc.message()
+        if (s.flags & tf.upload_mode) and not s.is_seeding and s.progress < 1.0:
+            return self._errors.get(info_hash) or _t("ошибка записи на диск")
+        self._errors.pop(info_hash, None)
+        return ""
+
+    def torrent_error(self, info_hash: str) -> str:
+        h = self.get_handle(info_hash)
+        if not h:
+            return ""
+        try:
+            return self._status_error(info_hash, h.status())
+        except RuntimeError:
+            return ""
+
+    def is_paused(self, info_hash: str) -> bool:
+        h = self.get_handle(info_hash)
+        if not h:
+            return False
+        try:
+            return self._user_paused(h.flags())
+        except RuntimeError:
+            return False
+
+    def _set_paused_meta(self, info_hash: str, paused: bool):
+        with self._lock:
+            meta = self.library.get(info_hash)
+            changed = meta is not None and bool(meta.get("paused")) != paused
+            if changed:
+                if paused:
+                    meta["paused"] = True
+                else:
+                    meta.pop("paused", None)
+        if changed:
+            self._save_library()
+
+    def pause(self, info_hash: str):
+        """Ставит на паузу. Сначала снимаем auto_managed: иначе менеджер
+        очереди libtorrent сам возобновит торрент через ~30 секунд."""
+        h = self.get_handle(info_hash)
+        if not h:
+            return
+        try:
+            h.unset_flags(self.lt.torrent_flags.auto_managed)
+            h.pause()
+        except RuntimeError as e:
+            print(f"[seed] pause failed for {info_hash[:8]}: {e}", flush=True)
+            return
+        self._set_paused_meta(info_hash, True)
+
+    def resume(self, info_hash: str):
+        """Снимает паузу и сбрасывает ошибку (после неё торрент стоит в
+        upload_mode и сам не продолжит, пока не выйдет таймаут повтора)."""
+        h = self.get_handle(info_hash)
+        if not h:
+            return
+        tf = self.lt.torrent_flags
+        try:
+            h.clear_error()
+            h.unset_flags(tf.upload_mode)
+            h.set_flags(tf.auto_managed)
+            h.resume()
+        except RuntimeError as e:
+            print(f"[seed] resume failed for {info_hash[:8]}: {e}", flush=True)
+            return
+        self._errors.pop(info_hash, None)
+        self._set_paused_meta(info_hash, False)
+
     def get_status(self, info_hash: str):
         with self._lock:
             h = self.handles.get(info_hash)
@@ -319,6 +407,8 @@ class SeedSession:
             "completed_at": meta.get("completed_at", 0),
             "active_time": getattr(s, "active_time", 0),
             "seeding_time": getattr(s, "seeding_time", 0),
+            "paused": self._user_paused(s.flags),
+            "error": self._status_error(info_hash, s),
         }
 
     def all_statuses(self) -> list:
@@ -335,6 +425,15 @@ class SeedSession:
                     (RESUME_DIR / f"{hid}.dat").write_bytes(buf)
                 except (RuntimeError, OSError) as e:
                     print(f"[seed] write resume failed: {e}", flush=True)
+            elif isinstance(a, (self.lt.file_error_alert, self.lt.torrent_error_alert)):
+                # Запоминаем текст: UI и DownloadWorker покажут, почему
+                # закачка встала (см. _status_error).
+                try:
+                    hid = self._hash_str(a.handle)
+                    self._errors[hid] = a.error.message() or a.message()
+                except (RuntimeError, AttributeError):
+                    pass
+                print(f"[seed][alert] {type(a).__name__}: {a.message()}", flush=True)
             elif isinstance(a, self.lt.udp_error_alert):
                 # Шум: пиры за NAT отвечают ICMP "port unreachable" на uTP-пакеты.
                 # На закачку не влияет, но забивает лог сотнями строк — пропускаем.
@@ -365,15 +464,12 @@ class SeedSession:
 
     def _load_stats(self) -> dict:
         default = {"total_downloaded": 0, "total_uploaded": 0, "daily": {}}
-        if STATS_FILE.exists():
-            try:
-                data = json.loads(STATS_FILE.read_text())
-                if "daily" not in data:
-                    data["daily"] = {}
-                return data
-            except (json.JSONDecodeError, OSError):
-                return default
-        return default
+        data = read_json_file(STATS_FILE)
+        if not isinstance(data, dict):
+            return default
+        for key, value in default.items():
+            data.setdefault(key, value)
+        return data
 
     def _save_stats(self):
         try:
