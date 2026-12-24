@@ -2,8 +2,13 @@
 
 All notable changes to TorFlash are documented here.
 
-## [Unreleased]
+## [1.11.2] — 2026-12-24
 Bugfixes from a full review of the app.
+
+**Updating from 1.11.1 with the built-in updater:** restart TorFlash once more
+by hand after it relaunches. Until then the new version runs on the unpacked
+libraries of the old one (the fix for that is in this release, so later updates
+restart cleanly).
 
 Flash drive
 - **Format** works on Linux: it called `udisksctl format`, a command that does
