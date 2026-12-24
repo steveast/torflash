@@ -15,7 +15,7 @@ from torflash.config import (
     LIBRARY_FILE, STORAGE_DEFAULT, STATS_FILE, _proxies,
     DEFAULT_LISTEN_PORT, LISTEN_PORT_SPAN,
 )
-from torflash.i18n import _t, DL_STATES
+from torflash.i18n import _t, dl_state
 from torflash.helpers import _safe_join, read_json_file
 
 
@@ -108,6 +108,8 @@ class SeedSession:
         # Текст последней дисковой ошибки по торренту (из file_error_alert):
         # в статусе libtorrent её нет, там только флаг upload_mode.
         self._errors: dict[str, str] = {}
+        # Сколько ответов на save_resume_data ещё не пришло (см. shutdown).
+        self._resume_pending = 0
         self.library: dict = self._load_library()
         self._restore_torrents()
 
@@ -123,6 +125,12 @@ class SeedSession:
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
 
+    @staticmethod
+    def _atomic_write_bytes(path: Path, data: bytes):
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+
     def _save_library(self):
         try:
             with self._lock:
@@ -131,19 +139,28 @@ class SeedSession:
         except OSError as e:
             print(f"[seed] failed to save library: {e}", flush=True)
 
-    def set_pending_flash(self, info_hash: str, value: bool = True):
+    def set_pending_flash(self, info_hash: str, value: bool = True, dst: str = ""):
+        """Отметка «после загрузки скопировать». dst — папка, выбранная
+        вручную; пусто — флешка (её каталог Movies), какая будет подключена."""
         with self._lock:
-            changed = info_hash in self.library
+            meta = self.library.get(info_hash)
+            changed = meta is not None
             if changed:
-                self.library[info_hash]["pending_flash_copy"] = value
+                meta["pending_flash_copy"] = value
+                if value and dst:
+                    meta["copy_dst"] = dst
+                else:
+                    meta.pop("copy_dst", None)
         if changed:
             self._save_library()
 
     def clear_pending_flash(self, info_hash: str):
         with self._lock:
-            changed = info_hash in self.library and "pending_flash_copy" in self.library[info_hash]
+            meta = self.library.get(info_hash)
+            changed = meta is not None and ("pending_flash_copy" in meta or "copy_dst" in meta)
             if changed:
-                self.library[info_hash].pop("pending_flash_copy", None)
+                meta.pop("pending_flash_copy", None)
+                meta.pop("copy_dst", None)
         if changed:
             self._save_library()
 
@@ -167,23 +184,49 @@ class SeedSession:
         except AttributeError:
             return str(handle.info_hash())
 
+    def _restore_params(self, hid: str, meta: dict):
+        """(add_torrent_params, источник) для восстановления торрента.
+
+        Источники по убыванию ценности: resume-файл (помнит проверенные куски),
+        кэш .torrent, magnet. Негодный источник не обрывает восстановление —
+        берём следующий. Раньше повреждённый resume-файл (запись оборвалась при
+        выключении) делал торрент невидимым, хотя рядом лежал целый .torrent."""
+        broken = (RuntimeError, OSError, ValueError, TypeError)
+        save_path = meta.get("save_path", str(STORAGE_DEFAULT))
+        rfile = RESUME_DIR / f"{hid}.dat"
+        tfile = TORRENTS_CACHE_DIR / f"{hid}.torrent"
+        errors = []
+        if rfile.exists():
+            try:
+                # read_resume_data возвращает add_torrent_params со всей нужной инфой
+                params = self.lt.read_resume_data(rfile.read_bytes())
+                if not params.save_path:
+                    params.save_path = save_path
+                return params, "resume"
+            except broken as e:
+                errors.append(f"resume: {e}")
+        if tfile.exists():
+            try:
+                params = self.lt.add_torrent_params()
+                params.ti = self.lt.torrent_info(self.lt.bdecode(tfile.read_bytes()))
+                params.save_path = save_path
+                return params, "torrent"
+            except broken as e:
+                errors.append(f".torrent: {e}")
+        magnet = meta.get("magnet") or ""
+        if magnet:
+            try:
+                params = self.lt.parse_magnet_uri(magnet)
+                params.save_path = save_path
+                return params, "magnet"
+            except broken as e:
+                errors.append(f"magnet: {e}")
+        raise RuntimeError("; ".join(errors) or "no resume data, .torrent or magnet")
+
     def _restore_torrents(self):
         for hid, meta in list(self.library.items()):
-            rfile = RESUME_DIR / f"{hid}.dat"
-            tfile = TORRENTS_CACHE_DIR / f"{hid}.torrent"
             try:
-                if rfile.exists():
-                    # read_resume_data возвращает add_torrent_params со всей нужной инфой
-                    params = self.lt.read_resume_data(rfile.read_bytes())
-                elif tfile.exists():
-                    params = self.lt.add_torrent_params()
-                    params.ti = self.lt.torrent_info(
-                        self.lt.bdecode(tfile.read_bytes())
-                    )
-                    params.save_path = meta.get("save_path", str(STORAGE_DEFAULT))
-                else:
-                    params = self.lt.parse_magnet_uri(meta.get("magnet", ""))
-                    params.save_path = meta.get("save_path", str(STORAGE_DEFAULT))
+                params, source = self._restore_params(hid, meta)
                 params.trackers = list({*(params.trackers or []), *EXTRA_TRACKERS})
                 if meta.get("paused"):
                     # Пауза пользователя переживает перезапуск, даже если
@@ -193,7 +236,7 @@ class SeedSession:
                 handle = self.ses.add_torrent(params)
                 self.handles[hid] = handle
                 print(
-                    f"[seed] restored {meta.get('title','?')[:60]} ({hid[:8]})",
+                    f"[seed] restored {meta.get('title','?')[:60]} ({hid[:8]}, {source})",
                     flush=True,
                 )
             except (RuntimeError, OSError, ValueError, TypeError) as e:
@@ -395,7 +438,7 @@ class SeedSession:
             "size": meta.get("size", 0),
             "progress": s.progress,
             "state_id": s.state,
-            "state": DL_STATES[s.state] if 0 <= s.state < len(DL_STATES) else str(s.state),
+            "state": dl_state(s.state),
             "download_rate": s.download_rate,
             "upload_rate": s.upload_rate,
             "num_peers": s.num_peers,
@@ -419,12 +462,17 @@ class SeedSession:
     def drain_alerts(self):
         for a in self.ses.pop_alerts():
             if isinstance(a, self.lt.save_resume_data_alert):
+                self._resume_pending -= 1
                 try:
                     hid = self._hash_str(a.handle)
                     buf = self.lt.write_resume_data_buf(a.params)
-                    (RESUME_DIR / f"{hid}.dat").write_bytes(buf)
+                    # Через временный файл: оборванная запись иначе оставляет
+                    # обрезанный resume-файл, который при запуске не читается.
+                    self._atomic_write_bytes(RESUME_DIR / f"{hid}.dat", bytes(buf))
                 except (RuntimeError, OSError) as e:
                     print(f"[seed] write resume failed: {e}", flush=True)
+            elif isinstance(a, self.lt.save_resume_data_failed_alert):
+                self._resume_pending -= 1
             elif isinstance(a, (self.lt.file_error_alert, self.lt.torrent_error_alert)):
                 # Запоминаем текст: UI и DownloadWorker покажут, почему
                 # закачка встала (см. _status_error).
@@ -450,6 +498,7 @@ class SeedSession:
         for h in handles:
             if h.is_valid() and h.status().has_metadata:
                 h.save_resume_data()
+                self._resume_pending += 1
 
     def apply_rate_limits(self, down_kbps: int, up_kbps: int):
         """0 — без ограничений. libtorrent ждёт байты/с."""
@@ -511,10 +560,21 @@ class SeedSession:
                     del daily[old_key]
         self._save_stats()
 
-    def shutdown(self):
+    def shutdown(self, timeout: float = 5.0):
+        """Сохраняет статистику и resume-данные перед выходом.
+
+        Ждём ровно до тех пор, пока libtorrent не ответит на каждый запрос
+        save_resume_data (обычно доли секунды); timeout — потолок на случай,
+        если ответ не придёт. Раньше выход всегда занимал полные 5 секунд."""
         self.update_stats()
+        # Сначала забираем ответы на прежние (периодические) запросы, затем
+        # считаем с нуля: потерянный когда-то ответ не должен растягивать выход.
+        self.drain_alerts()
+        self._resume_pending = 0
         self.request_save_resume_all()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + timeout
+        while True:
             self.drain_alerts()
-            time.sleep(0.2)
+            if self._resume_pending <= 0 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)

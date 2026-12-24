@@ -1,12 +1,13 @@
 """TorFlash: воркер скачивания одного торрента (QThread)."""
 
+import threading
 import time
 import traceback
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from torflash.session.seed_session import SeedSession
-from torflash.i18n import _t, DL_STATES
+from torflash.i18n import _t, dl_state
 from torflash.helpers import human_bytes, fmt_time
 
 
@@ -17,26 +18,36 @@ class DownloadWorker(QThread):
 
     def __init__(self, seed: SeedSession, magnet: str, save_dir: str,
                  torrent_url: str = "", mark_pending_flash: bool = False,
-                 cookies=None):
+                 cookies=None, copy_dst: str = ""):
         super().__init__()
         self.seed = seed
         self.magnet = magnet
         self.torrent_url = torrent_url
         self.save_dir = save_dir
         self.mark_pending_flash = mark_pending_flash
+        # Папка для копии, выбранная вручную ('' — флешка, каталог Movies).
+        self.copy_dst = copy_dst
         self.cookies = cookies
         self._cancel = False
         self._stop = False
+        self._wake = threading.Event()
         self.info_hash = ""
 
     def cancel(self):
         """Отмена пользователем — удаляет частичную закачку."""
         self._cancel = True
+        self._wake.set()
 
     def stop(self):
         """Мягкая остановка при выходе из приложения — НЕ удаляет файлы,
         торрент остаётся в сессии и доскачается при следующем запуске."""
         self._stop = True
+        self._wake.set()
+
+    def _pause(self, seconds: float):
+        """Пауза между опросами, которую cancel()/stop() обрывают сразу:
+        с time.sleep отмена и выход из приложения ждали до секунды-двух."""
+        self._wake.wait(seconds)
 
     def run(self):
         try:
@@ -48,7 +59,7 @@ class DownloadWorker(QThread):
                 self.failed.emit(_t("Ошибка: торрент не добавлен"))
                 return
             if self.mark_pending_flash:
-                self.seed.set_pending_flash(self.info_hash, True)
+                self.seed.set_pending_flash(self.info_hash, True, self.copy_dst)
             print(f"[DL] hash={self.info_hash[:8]} pending_flash={self.mark_pending_flash}", flush=True)
 
             self.progress.emit(0, _t("Получение метаданных…"))
@@ -70,7 +81,7 @@ class DownloadWorker(QThread):
                     return
                 s = handle.status()
                 self.progress.emit(0, _t("Получение метаданных… пиров: {}").format(s.num_peers))
-                time.sleep(1)
+                self._pause(1)
             self.seed.update_metadata(self.info_hash)
 
             info = handle.torrent_file()
@@ -89,7 +100,7 @@ class DownloadWorker(QThread):
                     self.failed.emit(_t("Отменено"))
                     return
                 s = handle.status()
-                state = DL_STATES[s.state] if 0 <= s.state < len(DL_STATES) else str(s.state)
+                state = dl_state(s.state)
                 pct = int(s.progress * 100)
                 elapsed = time.monotonic() - dl_start
                 downloaded = s.progress * total
@@ -110,7 +121,7 @@ class DownloadWorker(QThread):
                 if err:
                     # Текст приходит алертом, который UI разбирает раз в 1.5 с —
                     # даём ему дойти, чтобы показать причину, а не общую фразу.
-                    time.sleep(2)
+                    self._pause(2)
                     err = self.seed.torrent_error(self.info_hash) or err
                     print(f"[DL] torrent error, giving up: {err}", flush=True)
                     # Торрент и скачанное не трогаем: он остаётся в «Моей
@@ -119,7 +130,7 @@ class DownloadWorker(QThread):
                         _t("{}. Закачка остановлена — устраните причину и нажмите «Возобновить» во вкладке «Моя раздача».").format(err)
                     )
                     return
-                time.sleep(1)
+                self._pause(1)
                 tick += 1
 
             print("[DL] complete, kept in seed session", flush=True)

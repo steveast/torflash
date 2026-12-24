@@ -2,6 +2,57 @@
 
 All notable changes to TorFlash are documented here.
 
+## [Unreleased]
+Smaller fixes from the same review.
+
+Search
+- The magnet link found on the page of an NNM-Club or RuTracker torrent is
+  remembered: the "Hash" field used to stay empty, "Magnet" re-read the page on
+  every press and "Open in KTorrent" started KTorrent with no link at all.
+- The poster and screenshots always belong to the selected torrent: images of
+  a torrent you had already moved away from could arrive late and replace the
+  current ones. Details are loaded after a short pause and cached, so browsing
+  the list no longer sends a page request and up to 13 image requests per row.
+- Rutor: a `/` in the query (`AC/DC`) no longer cuts it to the last word, and
+  dates are shown as `2026-05-16`, so the date column sorts chronologically.
+- RuTracker: an expired session is renewed and the search repeated. It used to
+  show "Found: 0"; a rejected login is now an error, and a captcha is named.
+
+Library and downloads
+- Removing a torrent asks first — the "Remove" and "Remove + files" buttons,
+  the context menu and the Delete key all acted at once.
+- The "…" button works: the folder chosen with it is where finished downloads
+  are copied (it used to change nothing but the text field). It is remembered
+  with the torrent, so the copy also happens after a restart; a folder that is
+  not there at that moment is waited for, never recreated on the system disk.
+  Files are split at 3.9 GiB only if that folder is on FAT32.
+- Torrent states (downloading, seeding, …) are translated in the English
+  interface.
+- A damaged resume file no longer loses the torrent: it is restored from the
+  saved `.torrent`, then from the magnet link. Resume files are written
+  atomically.
+- Quitting does not wait five seconds every time: it ends as soon as every
+  torrent has saved its state. Cancelling a download and quitting no longer
+  wait for a sleeping download thread.
+
+Updates and autostart
+- The AppImage updates itself: it downloads the new AppImage and replaces its
+  own file. It used to download the bare binary and try to write it into the
+  read-only mounted image.
+- Installed from a package (AUR `torflash-bin`, any read-only location), the
+  app says a new version is out and that the package manager installs it,
+  instead of failing on a download into `/usr/bin`.
+- Autostart from an AppImage points at the AppImage file, not at its temporary
+  mount point, which is gone after a reboot. An existing broken entry is
+  repaired on start. Paths with spaces are quoted in the entry.
+
+Build
+- `appimagetool` and the AppImage runtime are pinned to fixed releases and
+  checked against SHA-256 hashes before use; they were downloaded from a moving
+  `continuous` tag in the job that holds the signing key.
+- The release signing key is given only to tag builds, not to pull-request
+  builds.
+
 ## [1.11.2] — 2026-12-24
 Bugfixes from a full review of the app.
 

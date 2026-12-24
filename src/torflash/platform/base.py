@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -102,7 +103,24 @@ class PlatformBackend(ABC):
     def is_autostart_enabled(self) -> bool:
         """Настроен ли автозапуск приложения."""
 
+    def repair_autostart(self) -> bool:
+        """Чинит запись автозапуска, если её команда указывает на исчезнувший
+        файл. True — запись переписана. По умолчанию ничего не делает."""
+        return False
+
     # --- автообновление ---
+
+    def install_kind(self) -> str:
+        """Как установлено приложение: "source" (из исходников), "binary"
+        (бинарник в каталоге пользователя), "appimage" или "package"
+        (обновляет менеджер пакетов). Встроенное обновление работает только
+        для "binary" и "appimage"."""
+        return "binary" if getattr(sys, "frozen", False) else "source"
+
+    def update_target(self) -> str:
+        """Файл, который заменяется при обновлении; новая версия скачивается в
+        его каталог. Для AppImage это сам .AppImage, а не sys.executable."""
+        return sys.executable
 
     @abstractmethod
     def update_artifact_name(self) -> str:

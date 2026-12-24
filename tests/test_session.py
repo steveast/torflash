@@ -211,3 +211,232 @@ class TestWindowsUpdateHelper:
         assert cmd[:2] == ["cmd", "/c"] and bat.suffix == ".bat"
         bat.read_bytes().decode("ascii")
         assert kwargs["env"]["TORFLASH_UPD_EXE"] == str(current)
+
+
+class FakeLt:
+    """Часть libtorrent, нужная восстановлению торрентов. Содержимое с
+    пометкой BROKEN (и пустой файл) считается повреждённым."""
+
+    def __init__(self):
+        self.torrent_flags = types.SimpleNamespace(
+            paused=PAUSED, auto_managed=AUTO_MANAGED, upload_mode=UPLOAD_MODE)
+
+    @staticmethod
+    def _params(**extra):
+        return types.SimpleNamespace(save_path="", trackers=[], flags=AUTO_MANAGED, ti=None, **extra)
+
+    def read_resume_data(self, data):
+        if not data or b"BROKEN" in data:
+            raise RuntimeError("invalid bencoding")
+        return self._params(origin="resume")
+
+    def add_torrent_params(self):
+        return self._params(origin="torrent")
+
+    def bdecode(self, data):
+        return None if b"BROKEN" in data else {"info": {}}
+
+    def torrent_info(self, decoded):
+        if decoded is None:
+            raise RuntimeError("not a torrent file")
+        return "torrent-info"
+
+    def parse_magnet_uri(self, uri):
+        if not uri.startswith("magnet:"):
+            raise RuntimeError("unsupported URL protocol")
+        return self._params(origin="magnet")
+
+
+def _restorable(tmp_path, monkeypatch, library):
+    resume, cache = tmp_path / "resume", tmp_path / "torrents"
+    resume.mkdir()
+    cache.mkdir()
+    monkeypatch.setattr(seed_session, "RESUME_DIR", resume)
+    monkeypatch.setattr(seed_session, "TORRENTS_CACHE_DIR", cache)
+    session = _session(library=library)
+    session.lt = FakeLt()
+    session.added = []
+    session.ses = types.SimpleNamespace(
+        add_torrent=lambda params: session.added.append(params) or FakeHandle())
+    return session, resume, cache
+
+
+MAGNET = "magnet:?xt=urn:btih:" + "a" * 40
+
+
+class TestRestore:
+    def test_resume_file_is_preferred(self, tmp_path, monkeypatch):
+        session, resume, cache = _restorable(tmp_path, monkeypatch, {"h": {"magnet": MAGNET}})
+        (resume / "h.dat").write_bytes(b"resume")
+        (cache / "h.torrent").write_bytes(b"torrent")
+        session._restore_torrents()
+        assert [p.origin for p in session.added] == ["resume"]
+        assert "h" in session.handles
+
+    def test_broken_resume_falls_back_to_the_torrent_file(self, tmp_path, monkeypatch):
+        # Запись resume-файла оборвалась при выключении. Раньше торрент после
+        # этого не восстанавливался вовсе, хотя .torrent лежал рядом целый.
+        session, resume, cache = _restorable(
+            tmp_path, monkeypatch, {"h": {"magnet": MAGNET, "save_path": "/data/movies"}})
+        (resume / "h.dat").write_bytes(b"BROKEN")
+        (cache / "h.torrent").write_bytes(b"torrent")
+        session._restore_torrents()
+        (params,) = session.added
+        assert params.origin == "torrent" and params.ti == "torrent-info"
+        assert params.save_path == "/data/movies"
+        assert "h" in session.handles
+
+    def test_truncated_resume_file(self, tmp_path, monkeypatch):
+        session, resume, cache = _restorable(tmp_path, monkeypatch, {"h": {"magnet": MAGNET}})
+        (resume / "h.dat").write_bytes(b"")
+        (cache / "h.torrent").write_bytes(b"torrent")
+        session._restore_torrents()
+        assert [p.origin for p in session.added] == ["torrent"]
+
+    def test_everything_on_disk_broken_falls_back_to_the_magnet(self, tmp_path, monkeypatch):
+        session, resume, cache = _restorable(tmp_path, monkeypatch, {"h": {"magnet": MAGNET}})
+        (resume / "h.dat").write_bytes(b"BROKEN")
+        (cache / "h.torrent").write_bytes(b"BROKEN")
+        session._restore_torrents()
+        assert [p.origin for p in session.added] == ["magnet"]
+
+    def test_nothing_usable_is_logged_and_skipped(self, tmp_path, monkeypatch, capsys):
+        library = {"dead": {"magnet": ""}, "ok": {"magnet": MAGNET}}
+        session, resume, _cache = _restorable(tmp_path, monkeypatch, library)
+        (resume / "dead.dat").write_bytes(b"BROKEN")
+        session._restore_torrents()
+        # Один негодный торрент не мешает остальным.
+        assert list(session.handles) == ["ok"]
+        assert "restore failed for dead" in capsys.readouterr().out
+
+    def test_user_pause_survives_the_fallback(self, tmp_path, monkeypatch):
+        session, resume, cache = _restorable(
+            tmp_path, monkeypatch, {"h": {"magnet": MAGNET, "paused": True}})
+        (resume / "h.dat").write_bytes(b"BROKEN")
+        (cache / "h.torrent").write_bytes(b"torrent")
+        session._restore_torrents()
+        (params,) = session.added
+        assert params.flags & PAUSED and not params.flags & AUTO_MANAGED
+
+
+class _ResumeSaved:
+    def __init__(self, handle):
+        self.handle = handle
+        self.params = b"params"
+
+
+class _ResumeFailed:
+    def __init__(self, handle):
+        self.handle = handle
+
+
+class _ResumeHandle:
+    """Отвечает на save_resume_data алертом в очередь сессии (или молчит)."""
+
+    def __init__(self, name, queue, answer=_ResumeSaved):
+        self.name = name
+        self.queue = queue
+        self.answer = answer
+
+    def is_valid(self):
+        return True
+
+    def status(self):
+        return types.SimpleNamespace(has_metadata=True)
+
+    def info_hash(self):
+        return self.name
+
+    def save_resume_data(self):
+        if self.answer is not None:
+            self.queue.append(self.answer(self))
+
+
+def _saving_session(tmp_path, monkeypatch, answers):
+    resume = tmp_path / "resume"
+    resume.mkdir()
+    monkeypatch.setattr(seed_session, "RESUME_DIR", resume)
+    session = _session()
+    queue = []
+    session.handles = {f"h{i}": _ResumeHandle(f"h{i}", queue, a) for i, a in enumerate(answers)}
+    other = type("other_alert", (), {})
+    session.lt = types.SimpleNamespace(
+        save_resume_data_alert=_ResumeSaved, save_resume_data_failed_alert=_ResumeFailed,
+        file_error_alert=other, torrent_error_alert=other, udp_error_alert=other,
+        write_resume_data_buf=lambda params: b"resume-bytes",
+    )
+
+    def pop_alerts():
+        taken = list(queue)
+        queue.clear()
+        return taken
+    session.ses = types.SimpleNamespace(pop_alerts=pop_alerts)
+    session._resume_pending = 0
+    session.update_stats = lambda: None
+    return session, resume
+
+
+class TestShutdown:
+    def test_returns_as_soon_as_every_torrent_answered(self, tmp_path, monkeypatch):
+        import time
+        session, resume = _saving_session(tmp_path, monkeypatch, [_ResumeSaved, _ResumeSaved, _ResumeFailed])
+        started = time.monotonic()
+        session.shutdown(timeout=5)
+        # Раньше выход всегда ждал полные 5 секунд.
+        assert time.monotonic() - started < 1.0
+        assert sorted(p.name for p in resume.iterdir()) == ["h0.dat", "h1.dat"]
+        assert (resume / "h0.dat").read_bytes() == b"resume-bytes"
+
+    def test_no_torrents_no_wait(self, tmp_path, monkeypatch):
+        import time
+        session, _resume = _saving_session(tmp_path, monkeypatch, [])
+        started = time.monotonic()
+        session.shutdown(timeout=5)
+        assert time.monotonic() - started < 0.5
+
+    def test_silent_torrent_is_bounded_by_the_timeout(self, tmp_path, monkeypatch):
+        import time
+        session, resume = _saving_session(tmp_path, monkeypatch, [_ResumeSaved, None])
+        started = time.monotonic()
+        session.shutdown(timeout=0.3)
+        assert 0.25 <= time.monotonic() - started < 2.0
+        assert [p.name for p in resume.iterdir()] == ["h0.dat"]
+
+    def test_stale_counter_does_not_stretch_the_exit(self, tmp_path, monkeypatch):
+        import time
+        session, _resume = _saving_session(tmp_path, monkeypatch, [_ResumeSaved])
+        session._resume_pending = 7  # когда-то потерянные ответы
+        started = time.monotonic()
+        session.shutdown(timeout=5)
+        assert time.monotonic() - started < 1.0
+
+    def test_resume_file_is_written_atomically(self, tmp_path, monkeypatch):
+        session, resume = _saving_session(tmp_path, monkeypatch, [_ResumeSaved])
+        (resume / "h0.dat").write_bytes(b"old")
+        session.shutdown(timeout=1)
+        assert (resume / "h0.dat").read_bytes() == b"resume-bytes"
+        assert not list(resume.glob("*.tmp"))
+
+
+class TestPendingCopy:
+    def test_manual_folder_is_remembered_with_the_mark(self):
+        session = _session()
+        session.set_pending_flash("h", True, "/mnt/nas/Movies")
+        assert session.library["h"] == {"title": "t", "pending_flash_copy": True, "copy_dst": "/mnt/nas/Movies"}
+        assert session.saved
+
+    def test_flash_mark_drops_an_old_folder(self):
+        session = _session(library={"h": {"title": "t", "copy_dst": "/old"}})
+        session.set_pending_flash("h", True)
+        assert session.library["h"] == {"title": "t", "pending_flash_copy": True}
+
+    def test_clear_removes_both(self):
+        session = _session(library={"h": {"title": "t", "pending_flash_copy": True, "copy_dst": "/x"}})
+        session.clear_pending_flash("h")
+        assert session.library["h"] == {"title": "t"}
+
+    def test_clear_without_a_mark_does_not_rewrite_the_library(self):
+        session = _session()
+        session.clear_pending_flash("h")
+        session.clear_pending_flash("missing")
+        assert session.saved == []

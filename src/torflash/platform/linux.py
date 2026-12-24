@@ -16,7 +16,11 @@ import sys
 from pathlib import Path
 
 from .. import config
-from ..helpers import fat32_label, pick_flash_mount, removable_mounts, user_mount_dirs
+from ..helpers import (
+    appimage_path, desktop_exec_arg, desktop_exec_program, fat32_label, install_kind,
+    pick_flash_mount,
+    removable_mounts, user_mount_dirs,
+)
 from .base import OpResult, PlatformBackend, StatusCallback
 
 
@@ -296,30 +300,69 @@ class LinuxBackend(PlatformBackend):
     def is_autostart_enabled(self) -> bool:
         return self.AUTOSTART_FILE.exists()
 
+    def _autostart_command(self) -> str:
+        if getattr(sys, "frozen", False):
+            # В AppImage sys.executable лежит во временной точке монтирования
+            # (/tmp/.mount_…): после перезагрузки её нет, и автозапуск молча не
+            # срабатывал. Запускать надо сам файл .AppImage.
+            return desktop_exec_arg(appimage_path() or sys.executable)
+        return f"/usr/bin/python3 {desktop_exec_arg(self._entry_script())}"
+
     def set_autostart(self, enabled: bool) -> None:
         if enabled:
             self.AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
-            if getattr(sys, "frozen", False):
-                exe = sys.executable
-            else:
-                exe = f"/usr/bin/python3 {self._entry_script()}"
-            icon = config.ASSETS_DIR / "torflash.svg"
             content = (
                 "[Desktop Entry]\n"
                 "Type=Application\n"
                 f"Name={config.APP_NAME}\n"
-                f"Exec={exe} --hidden\n"
-                f"Icon={icon}\n"
+                f"Exec={self._autostart_command()} --hidden\n"
+                # Имя из темы значков: файл туда кладут и пакет, и само
+                # приложение. Путь из ASSETS_DIR не годится — у сборки это
+                # временный каталог распаковки.
+                "Icon=torflash\n"
                 "Terminal=false\n"
                 "X-GNOME-Autostart-enabled=true\n"
                 "X-KDE-autostart-after=panel\n"
             )
-            self.AUTOSTART_FILE.write_text(content)
+            self.AUTOSTART_FILE.write_text(content, encoding="utf-8")
             self.AUTOSTART_FILE.chmod(0o755)
         else:
             self.AUTOSTART_FILE.unlink(missing_ok=True)
 
+    def _autostart_program(self) -> str:
+        """Программа из строки Exec записи автозапуска ('' — не разобрать)."""
+        try:
+            text = self.AUTOSTART_FILE.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        for line in text.splitlines():
+            if line.startswith("Exec="):
+                return desktop_exec_program(line[len("Exec="):])
+        return ""
+
+    def repair_autostart(self) -> bool:
+        # Записи, сделанные из AppImage прежними версиями, указывают на
+        # /tmp/.mount_…/usr/bin/TorFlash. Трогаем только запись с исчезнувшей
+        # программой и только из сборки: запуск из исходников не должен
+        # перенаправлять автозапуск установленного приложения на себя.
+        if not getattr(sys, "frozen", False):
+            return False
+        program = self._autostart_program()
+        if not program or not os.path.isabs(program) or os.path.exists(program):
+            return False
+        try:
+            self.set_autostart(True)
+        except OSError:
+            return False
+        return True
+
     # --- автообновление ---
+
+    def install_kind(self) -> str:
+        return install_kind()
+
+    def update_target(self) -> str:
+        return appimage_path() or sys.executable
 
     def update_artifact_name(self) -> str:
         return "TorFlash.new"
