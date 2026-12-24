@@ -53,7 +53,7 @@ A cross-platform desktop app in PyQt5 (Linux, Windows, macOS). Downloads via `li
 - 🚦 **Rate limits** (down / up KB/s) in settings
 - 🌍 **Global proxy** (SOCKS5 / HTTP) — applies to all network requests (search, posters, updates), configured in a dedicated Network section
 - ⚙️ **Settings tab**: autostart at login, hidden start, minimize-to-tray, RuTracker credentials
-- 🔄 **Self-update** from GitHub Releases — manual + automatic daily check
+- 🔄 **Self-update** from GitHub Releases — manual + automatic daily check. The binary and the AppImage replace themselves; a package install (AUR) is told to update through the package manager
 - 🔧 **CLI mode** for headless use: `torflash_cli.py search QUERY | list | download URL | remove HASH`
 
 ## Screenshot

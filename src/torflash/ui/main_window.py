@@ -1,5 +1,6 @@
 """TorFlash: главное окно приложения (вкладки поиск/библиотека/флешка/настройки)."""
 
+import html
 import os
 import re
 import shutil
@@ -27,6 +28,7 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -53,8 +55,8 @@ from torflash.config import (
 )
 from torflash.i18n import _t, set_language
 from torflash.helpers import (
-    human_bytes, parse_size_text, fmt_time, _result_id, group_movie_parts, MAGNET_HASH_RE,
-    needs_fat32_split,
+    human_bytes, parse_size_text, fmt_time, _result_id, pin_result_id, group_movie_parts,
+    MAGNET_HASH_RE, needs_fat32_split,
 )
 from torflash.platform import backend
 from torflash.session.seed_session import SeedSession
@@ -74,13 +76,16 @@ from torflash.runtime import themed_icon
 
 
 class MainWindow(QMainWindow):
+    META_DELAY_MS = 250     # пауза перед запросом деталей выбранной раздачи
+    META_CACHE_MAX = 60     # страниц раздач в памяти
+    IMAGE_CACHE_MAX = 120   # постеров и миниатюр в памяти
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1300, 760)
         icon_path = ASSETS_DIR / "torflash.svg"
         if icon_path.exists():
-            from PyQt5.QtGui import QIcon
             self.setWindowIcon(QIcon(str(icon_path)))
 
         # состояние
@@ -94,6 +99,7 @@ class MainWindow(QMainWindow):
         self._pending_copy_worker: CopyWorker | None = None  # library auto-copy
         self._pending_copy_hash: str | None = None
         self._pending_copy_title: str = ""
+        self._pending_copy_dst: str = ""  # папка, выбранная вручную ('' — флешка)
         # Торренты, чью копию на флешку не повторяем сами: она уже падала
         # (нет места, флешку выдернули). Сбрасывается, когда флешку вынули,
         # освободили на ней место или пользователь снова нажал «На флешку».
@@ -102,9 +108,28 @@ class MainWindow(QMainWindow):
         self._arm_hint: str = ""  # текст подсказки взведённой кнопки (для баннера)
         self._pending_update: tuple | None = None
         self._updating = False  # flag for update-download reusing progress_box
+        # Папка для копии, выбранная кнопкой «…» (None — копируем на флешку).
+        self._manual_dst: str | None = None
+        # Детали выбранной раздачи. Страницу и картинки запрашиваем с задержкой
+        # (быстрое листание списка не должно слать запрос на каждую строку) и
+        # запоминаем, чтобы возврат к раздаче не качал всё заново.
+        self._current_meta_url: str = ""
+        self._current_meta_provider: str = ""
+        self._current_poster_url: str = ""
+        self._current_shot_urls: list[str] = []
+        self._shown_shots: set[str] = set()      # миниатюры, уже добавленные в галерею
+        self._image_inflight: set[str] = set()   # картинки, которые сейчас качаются
+        self._meta_inflight: set[str] = set()    # страницы раздач, которые сейчас качаются
+        self._meta_cache: dict[str, dict] = {}
+        self._image_cache: dict[str, bytes] = {}
+        self._meta_timer = QTimer(self)
+        self._meta_timer.setSingleShot(True)
+        self._meta_timer.setInterval(self.META_DELAY_MS)
+        self._meta_timer.timeout.connect(self._fetch_current_meta)
         # Temporary UI state for the currently displayed progress
         self.dl_phase: str = ""
         self.dl_progress: tuple = (0, "")
+        self.dl_dst: str = ""   # куда копируется показанная загрузка
         flash = backend.find_flash_mount()
         if flash:
             self.dst_dir: str = str(Path(flash) / "Movies")
@@ -114,13 +139,18 @@ class MainWindow(QMainWindow):
             self._initial_use_flash = False
         self.settings = QSettings("TorFlash", "TorFlash")
         self._restrict_settings_perms()
+        # Автозапуск, записанный из AppImage прежней версией, указывает на
+        # временный путь — чиним до того, как нарисуем галочку в настройках.
+        try:
+            backend.repair_autostart()
+        except Exception as e:  # автозапуск не повод не запуститься
+            print(f"[main] autostart repair failed: {e}", flush=True)
         set_language(self.settings.value("language", "ru", type=str))
         self.seed = SeedSession()
         self._build_ui()
         self._apply_style()
         self._build_tray()
         # Тикер для обновления вкладки «Моя раздача»
-        from PyQt5.QtCore import QTimer
         self._lib_timer = QTimer(self)
         self._lib_timer.setInterval(2000)
         self._lib_timer.timeout.connect(self._refresh_library)
@@ -264,7 +294,7 @@ class MainWindow(QMainWindow):
         dst_row.addWidget(self.dst_edit, 1)
         self.dst_btn = QToolButton()
         self.dst_btn.setText("…")
-        self.dst_btn.setToolTip(_t("Выбрать папку вручную"))
+        self.dst_btn.setToolTip(_t("Выбрать папку вручную — копия загрузок пойдёт в неё, а не на флешку"))
         self.dst_btn.clicked.connect(self.choose_destination)
         dst_row.addWidget(self.dst_btn)
         self.flash_redetect = QToolButton()
@@ -957,12 +987,14 @@ class MainWindow(QMainWindow):
             self._show_banner(
                 _t("Флешка извлечена ({}) — можно вынимать").format(res.device or mount), kind="info"
             )
-        # Переходим в режим ~/Storage
-        self.flash_check.blockSignals(True)
-        self.flash_check.setChecked(False)
-        self.flash_check.blockSignals(False)
-        self.dst_dir = str(Path.home() / "Storage")
-        self.dst_edit.setText(self.dst_dir)
+        # Переходим в режим ~/Storage (если копия не идёт в папку, выбранную
+        # вручную: к извлечённой флешке она отношения не имеет).
+        if self._manual_dst is None:
+            self.flash_check.blockSignals(True)
+            self.flash_check.setChecked(False)
+            self.flash_check.blockSignals(False)
+            self.dst_dir = str(Path.home() / "Storage")
+            self.dst_edit.setText(self.dst_dir)
         self.statusBar().showMessage(_t("Флешка безопасно извлечена"), 5000)
 
     def _build_library_detail(self) -> QWidget:
@@ -1173,7 +1205,6 @@ class MainWindow(QMainWindow):
         self._screenshots_layout.addStretch()
         self.screenshots_scroll.setWidget(self._screenshots_widget)
         card_v.addWidget(self.screenshots_scroll)
-        self._screenshot_fetchers: list = []
 
         self.description_view = QTextBrowser()
         self.description_view.setOpenExternalLinks(True)
@@ -1475,10 +1506,22 @@ class MainWindow(QMainWindow):
         it = self.table.item(row, 0)
         if it is None:
             return None
-        return it.data(Qt.UserRole)
+        # В ячейке лежит индекс, а не сам результат: Qt хранит dict как
+        # QVariantMap и отдаёт каждый раз новую копию, так что найденный позже
+        # magnet «запоминался» в объекте, которого больше никто не видел.
+        idx = it.data(Qt.UserRole)
+        if isinstance(idx, int) and 0 <= idx < len(self.results):
+            return self.results[idx]
+        return None
 
     def _on_selection_changed(self):
         r = self.current_result()
+        # Запрос деталей прежней строки ещё не ушёл — он больше не нужен.
+        self._meta_timer.stop()
+        self._current_meta_url = ""
+        self._current_poster_url = ""
+        self._current_shot_urls = []
+        self._shown_shots = set()
         if not r:
             self.detail_card.setVisible(False)
             self.empty_label.setVisible(True)
@@ -1490,8 +1533,7 @@ class MainWindow(QMainWindow):
         self.size_val.setText(r["size"])
         self.seeds_val.setText(r["seeds"])
         self.leech_val.setText(r["leech"])
-        m = MAGNET_HASH_RE.search(r["magnet"])
-        self.hash_val.setText(m.group(1) if m else "—")
+        self._show_hash(r)
         self._refresh_flash_info()
         # Сбрасываем постер/описание, запускаем фоновое получение деталей
         self.poster_label.setVisible(False)
@@ -1501,12 +1543,31 @@ class MainWindow(QMainWindow):
         self.description_view.setVisible(False)
         self.description_view.clear()
         self._current_meta_url = r["page"]
+        self._current_meta_provider = r.get("provider", "")
         # Обновляем кнопку/прогресс при смене выделенного результата
         self._sync_detail_buttons(r)
-        if r["page"]:
-            self._meta_fetcher = MetaFetcher(r["page"], r.get("provider", ""))
-            self._meta_fetcher.fetched.connect(self._on_meta_fetched)
-            self._track_thread(self._meta_fetcher)
+        if not r["page"]:
+            return
+        cached = self._meta_cache.get(r["page"])
+        if cached is not None:
+            self._show_meta(r["page"], cached)
+        else:
+            self._meta_timer.start()
+
+    def _show_hash(self, r: dict):
+        m = MAGNET_HASH_RE.search(r.get("magnet") or "")
+        self.hash_val.setText(m.group(1) if m else "—")
+
+    def _fetch_current_meta(self):
+        """Запрос страницы выбранной раздачи (по таймеру после выбора строки)."""
+        url = self._current_meta_url
+        if not url or url in self._meta_cache or url in self._meta_inflight:
+            return
+        self._meta_inflight.add(url)
+        fetcher = MetaFetcher(url, self._current_meta_provider)
+        fetcher.fetched.connect(self._on_meta_fetched)
+        fetcher.finished.connect(lambda u=url: self._meta_inflight.discard(u))
+        self._track_thread(fetcher)
 
     def _track_thread(self, t):
         """Удерживаем ссылку на фоновый QThread до завершения и стартуем его.
@@ -1518,39 +1579,87 @@ class MainWindow(QMainWindow):
         t.finished.connect(lambda: self._bg_threads.discard(t))
         t.start()
 
+    @staticmethod
+    def _cache_put(cache: dict, key: str, value, limit: int):
+        """Кладёт значение в кэш, вытесняя самые старые записи сверх limit."""
+        cache.pop(key, None)
+        cache[key] = value
+        while len(cache) > limit:
+            cache.pop(next(iter(cache)))
+
+    def _result_by_page(self, url: str) -> dict | None:
+        for r in self.results:
+            if r.get("page") == url:
+                return r
+        return None
+
     def _on_meta_fetched(self, url: str, data: dict):
-        # Игнорируем если пользователь уже выбрал другой торрент
-        if getattr(self, "_current_meta_url", None) != url:
-            return
-        # Сохраняем добытый magnet в результат, чтобы «Копировать magnet»
-        # работал для источников без magnet в листинге (NNM/RuTracker).
+        # Пустой ответ (сеть, блокировка) не запоминаем — при следующем выборе
+        # попробуем ещё раз.
+        if any(data.get(k) for k in ("description", "poster_url", "screenshots", "magnet")):
+            self._cache_put(self._meta_cache, url, data, self.META_CACHE_MAX)
+        # Сохраняем добытый magnet в результат, чтобы «Magnet» и KTorrent
+        # работали для источников без magnet в листинге (NNM/RuTracker) — даже
+        # если пользователь уже ушёл на другую строку.
         m = (data.get("magnet") or "").strip()
-        if m:
-            cur = self.current_result()
-            if cur and cur.get("page") == url and not (cur.get("magnet") or "").strip():
+        r = self._result_by_page(url)
+        if m and r is not None and not (r.get("magnet") or "").strip():
+            r["magnet"] = m
+        # Игнорируем если пользователь уже выбрал другой торрент
+        if self._current_meta_url != url:
+            return
+        self._show_meta(url, data)
+
+    def _show_meta(self, url: str, data: dict):
+        """Показывает детали раздачи url (она сейчас выбрана)."""
+        cur = self.current_result()
+        if cur is not None and cur.get("page") == url:
+            m = (data.get("magnet") or "").strip()
+            if m and not (cur.get("magnet") or "").strip():
                 cur["magnet"] = m
+            self._show_hash(cur)
         desc = data.get("description") or ""
         if desc:
             self.description_view.setPlainText(desc.strip())
             self.description_view.setVisible(True)
         poster_url = data.get("poster_url") or ""
-        if poster_url:
-            self._poster_fetcher = PosterFetcher(poster_url, referer=url)
-            self._poster_fetcher.loaded.connect(self._on_poster_loaded)
-            self._track_thread(self._poster_fetcher)
-        # Скриншоты
-        screenshots = data.get("screenshots") or []
-        if screenshots:
-            self._screenshot_fetchers = []
-            for surl in screenshots[:12]:
-                f = PosterFetcher(surl, referer=url)
-                f.loaded.connect(self._on_screenshot_loaded)
-                self._screenshot_fetchers.append(f)
-                self._track_thread(f)
+        screenshots = list(data.get("screenshots") or [])[:12]
+        self._current_poster_url = poster_url
+        self._current_shot_urls = screenshots
+        for image_url in ([poster_url] if poster_url else []) + screenshots:
+            self._load_image(image_url, url)
 
-    def _on_poster_loaded(self, url: str, data: bytes):
+    def _load_image(self, url: str, referer: str):
+        """Постер или миниатюра: из кэша либо из сети (один запрос на адрес)."""
+        cached = self._image_cache.get(url)
+        if cached is not None:
+            self._route_image(url, cached)
+            return
+        if url in self._image_inflight:
+            return  # уже качается — результат придёт в _on_image_fetched
+        self._image_inflight.add(url)
+        fetcher = PosterFetcher(url, referer=referer)
+        fetcher.loaded.connect(self._on_image_fetched)
+        fetcher.finished.connect(lambda u=url: self._image_inflight.discard(u))
+        self._track_thread(fetcher)
+
+    def _on_image_fetched(self, url: str, data: bytes):
         if not data:
             return
+        self._cache_put(self._image_cache, url, data, self.IMAGE_CACHE_MAX)
+        self._route_image(url, data)
+
+    def _route_image(self, url: str, data: bytes):
+        """Отдаёт картинку карточке, только если она относится к выбранной
+        раздаче: загрузка для прежней строки могла закончиться уже после
+        выбора другой, и раньше её постер и скриншоты попадали в чужую карточку."""
+        if url == self._current_poster_url:
+            self._on_poster_loaded(url, data)
+        if url in self._current_shot_urls and url not in self._shown_shots:
+            self._shown_shots.add(url)
+            self._on_screenshot_loaded(url, data)
+
+    def _on_poster_loaded(self, url: str, data: bytes):
         from PyQt5.QtGui import QPixmap
         pix = QPixmap()
         pix.loadFromData(data)
@@ -1565,11 +1674,8 @@ class MainWindow(QMainWindow):
             item = self._screenshots_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-        self._screenshot_fetchers = []
 
     def _on_screenshot_loaded(self, url: str, data: bytes):
-        if not data:
-            return
         from PyQt5.QtGui import QPixmap
         pix = QPixmap()
         pix.loadFromData(data)
@@ -1588,7 +1694,6 @@ class MainWindow(QMainWindow):
     def _show_screenshot_full(self, thumb_pix, url: str):
         """Показать скриншот в полном размере в отдельном окне."""
         from PyQt5.QtGui import QPixmap
-        from PyQt5.QtWidgets import QDialog, QLabel, QVBoxLayout, QScrollArea
         dlg = QDialog(self)
         dlg.setWindowTitle(_t("Скриншот"))
         dlg.resize(900, 600)
@@ -1633,6 +1738,7 @@ class MainWindow(QMainWindow):
         if slot:
             self.dl_progress = slot.progress
             self.dl_phase = slot.phase
+            self.dl_dst = slot.dst_dir
             self._refresh_progress_widget()
             self.progress_box.setVisible(True)
             self.flash_btn.setEnabled(False)
@@ -1647,7 +1753,7 @@ class MainWindow(QMainWindow):
         if self.dl_phase == "dl":
             self.progress_phase.setText(_t("Скачивание торрента"))
         elif self.dl_phase == "copy":
-            self.progress_phase.setText(_t("Копирование → {}").format(self.dst_dir))
+            self.progress_phase.setText(_t("Копирование → {}").format(self.dl_dst or self.dst_dir))
         # тот же прогресс-бар, но зелёная заливка для фазы copy
         if self.progress_bar.property("phase") != self.dl_phase:
             self.progress_bar.setProperty("phase", self.dl_phase)
@@ -1762,6 +1868,9 @@ class MainWindow(QMainWindow):
         display = self._provider_display(provider_name)
         for offset, r in enumerate(results):
             i = before + offset
+            # Идентификатор закрепляем сразу: позже у результата может
+            # появиться magnet, а ключ слота загрузки меняться не должен.
+            pin_result_id(r)
             cells = (
                 ("date", r["date"]),
                 ("provider", display),
@@ -1779,7 +1888,7 @@ class MainWindow(QMainWindow):
                 else:
                     item = QTableWidgetItem(text)
                 if j == 0:
-                    item.setData(Qt.UserRole, r)
+                    item.setData(Qt.UserRole, i)
                 self.table.setItem(i, j, item)
         self._search_in_flight -= 1
         if self._search_in_flight <= 0:
@@ -1813,6 +1922,8 @@ class MainWindow(QMainWindow):
     # ---------- destination ----------
 
     def _on_flash_toggle(self, checked: bool):
+        # Галочку трогают руками — цель снова флешка; папку вручную задаёт «…».
+        self._manual_dst = None
         if checked:
             flash = backend.find_flash_mount()
             if not flash:
@@ -1826,25 +1937,38 @@ class MainWindow(QMainWindow):
         else:
             self.dst_dir = str(Path.home() / "Storage")
         self.dst_edit.setText(self.dst_dir)
+        self._refresh_flash_info()
 
     def choose_destination(self):
         d = QFileDialog.getExistingDirectory(self, _t("Куда копировать"), self.dst_dir)
         if d:
-            self.dst_dir = d
-            self.dst_edit.setText(d)
-            # Ручной выбор — снимаем галочку флешки
-            self.flash_check.blockSignals(True)
-            self.flash_check.setChecked(False)
-            self.flash_check.blockSignals(False)
-            self.statusBar().showMessage(_t("Папка: {}").format(d), 3000)
+            self._set_manual_dst(d)
+
+    def _set_manual_dst(self, d: str):
+        """Папка для копии, выбранная вручную: загрузки, запущенные после
+        этого, дублируются в неё, а не на флешку.
+
+        Раньше ручной выбор снимал галочку «Дублировать…», а копия делается
+        только с ней и всегда на флешку — кнопка «…» ни на что не влияла."""
+        self._manual_dst = d
+        self.dst_dir = d
+        self.dst_edit.setText(d)
+        self.flash_check.blockSignals(True)
+        self.flash_check.setChecked(True)
+        self.flash_check.blockSignals(False)
+        self.statusBar().showMessage(_t("Копия загрузок — в папку: {}").format(d), 4000)
+        self._refresh_flash_info()
 
     def redetect_flash(self):
         flash = backend.find_flash_mount()
         if flash:
             if self.flash_check.isChecked():
+                # «Найти флешку заново» возвращает цель с ручной папки на флешку.
+                self._manual_dst = None
                 self.dst_dir = str(Path(flash) / "Movies")
                 self.dst_edit.setText(self.dst_dir)
             self.statusBar().showMessage(_t("Найдена флешка: {}").format(flash), 4000)
+            self._refresh_flash_info()
         else:
             self.statusBar().showMessage(_t("Флешка не обнаружена"), 4000)
 
@@ -1902,16 +2026,13 @@ class MainWindow(QMainWindow):
         if cb.supportsSelection():
             cb.setText(text, QClipboard.Selection)
 
-    def copy_magnet(self):
-        r = self.current_result()
-        if not r:
-            return
+    def _with_magnet(self, r: dict, action):
+        """Вызывает action(magnet). У NNM/RuTracker magnet в листинге нет —
+        тогда сначала достаём его со страницы раздачи."""
         magnet = (r.get("magnet") or "").strip()
         if magnet:
-            self._set_clipboard(magnet)
-            self.statusBar().showMessage(_t("Magnet скопирован"), 3000)
+            action(magnet)
             return
-        # У NNM/RuTracker magnet нет в листинге — достаём со страницы раздачи.
         page = r.get("page") or ""
         if not page:
             self._show_banner(_t("У этого источника нет magnet — используйте «Скачать»"))
@@ -1921,14 +2042,25 @@ class MainWindow(QMainWindow):
 
         def _on_magnet(url, data, _r=r):
             m = (data.get("magnet") or "").strip()
-            if m:
-                _r["magnet"] = m
-                self._set_clipboard(m)
-                self.statusBar().showMessage(_t("Magnet скопирован"), 3000)
-            else:
+            if not m:
                 self._show_banner(_t("У этого источника нет magnet — используйте «Скачать»"))
+                return
+            _r["magnet"] = m
+            if self.current_result() is _r:
+                self._show_hash(_r)
+            action(m)
         fetcher.fetched.connect(_on_magnet)
         self._track_thread(fetcher)
+
+    def copy_magnet(self):
+        r = self.current_result()
+        if not r:
+            return
+
+        def _copy(magnet: str):
+            self._set_clipboard(magnet)
+            self.statusBar().showMessage(_t("Magnet скопирован"), 3000)
+        self._with_magnet(r, _copy)
 
     def open_page(self):
         r = self.current_result()
@@ -1945,11 +2077,15 @@ class MainWindow(QMainWindow):
         if not exe:
             self._show_banner(_t("KTorrent не найден в PATH"))
             return
-        try:
-            subprocess.Popen([exe, r["magnet"]])
-            self.statusBar().showMessage(_t("Открыто в KTorrent"), 3000)
-        except OSError as e:
-            self._show_banner(_t("Ошибка запуска KTorrent: {}").format(e))
+
+        def _launch(magnet: str):
+            # Раньше для NNM/RuTracker сюда уходила пустая строка.
+            try:
+                subprocess.Popen([exe, magnet])
+                self.statusBar().showMessage(_t("Открыто в KTorrent"), 3000)
+            except OSError as e:
+                self._show_banner(_t("Ошибка запуска KTorrent: {}").format(e))
+        self._with_magnet(r, _launch)
 
     def save_torrent_file(self):
         r = self.current_result()
@@ -2005,7 +2141,9 @@ class MainWindow(QMainWindow):
             self._show_banner(_t("Не удалось создать {}: {}").format(STORAGE_DEFAULT, e))
             return
         self._hide_banner()
-        slot = _DlSlot(result=r, use_flash=self.flash_check.isChecked())
+        use_copy = self.flash_check.isChecked()
+        copy_dst = (self._manual_dst or "") if use_copy else ""
+        slot = _DlSlot(result=r, use_flash=use_copy, copy_dst=copy_dst)
         self._active_dls[rid] = slot
         self._sync_detail_buttons()
         # Для провайдеров с авторизацией (RuTracker) передаём cookies сессии
@@ -2018,6 +2156,7 @@ class MainWindow(QMainWindow):
             r.get("torrent_url", ""),
             mark_pending_flash=slot.use_flash,
             cookies=cookies,
+            copy_dst=copy_dst,
         )
         slot.worker = worker
         worker.progress.connect(lambda pct, st, sid=rid: self._on_dl_progress(sid, pct, st))
@@ -2092,6 +2231,7 @@ class MainWindow(QMainWindow):
         if cur and _result_id(cur) == slot_id:
             self.dl_progress = slot.progress
             self.dl_phase = slot.phase
+            self.dl_dst = slot.dst_dir
             self._refresh_progress_widget()
 
     def _on_copy_done(self, slot_id: str, report: list):
@@ -2103,11 +2243,18 @@ class MainWindow(QMainWindow):
             self.seed.clear_pending_flash(slot.info_hash)
         self._flash_copy_active = None
         self.statusBar().showMessage(f"{_t('Готово')}: {summary}", 8000)
-        self._show_banner(
-            _t("Скопировано на флешку. Оригинал в ~/Storage, раздаётся."),
-            kind="info",
-        )
-        self._notify(_t("Скопировано на флешку"), title)
+        if slot and slot.copy_dst:
+            self._show_banner(
+                _t("Скопировано в {}. Оригинал в ~/Storage, раздаётся.").format(slot.copy_dst),
+                kind="info",
+            )
+            self._notify(_t("Копирование завершено"), title)
+        else:
+            self._show_banner(
+                _t("Скопировано на флешку. Оригинал в ~/Storage, раздаётся."),
+                kind="info",
+            )
+            self._notify(_t("Скопировано на флешку"), title)
         self._sync_detail_buttons()
         # Start next queued flash copy if any
         self._start_next_flash_copy()
@@ -2148,6 +2295,36 @@ class MainWindow(QMainWindow):
         нужно (exFAT, NTFS, ext4 держат файлы любого размера)."""
         return FAT32_MAX_PART if needs_fat32_split(backend.flash_fstype(mount)) else 0
 
+    @staticmethod
+    def _mount_point(path: str) -> str:
+        """Точка монтирования, на которой лежит path (бэкенды определяют тип
+        ФС по корню тома, а не по произвольной папке)."""
+        cur = os.path.realpath(path)
+        while not os.path.ismount(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return cur
+
+    def _copy_target(self, manual: str, mount: "str | None") -> "tuple[str, int] | None":
+        """Куда копировать и с каким пределом размера файла: (папка, предел).
+        None — цель сейчас недоступна (флешка не подключена, папка исчезла).
+
+        manual — папка, выбранная вручную ('' — флешка, её каталог Movies)."""
+        if manual:
+            # Папку не создаём: её выбирали в диалоге, значит она была. Нет её
+            # — отключён диск, и mkdir положил бы копию на системный раздел.
+            if not os.path.isdir(manual):
+                return None
+            fs = backend.flash_fstype(self._mount_point(manual))
+            # Тип ФС неизвестен — для произвольной папки не режем: в отличие
+            # от флешки, FAT32 тут скорее исключение.
+            return manual, (FAT32_MAX_PART if fs and needs_fat32_split(fs) else 0)
+        if not mount:
+            return None
+        return str(Path(mount) / "Movies"), self._flash_chunk_size(mount)
+
     def _start_next_flash_copy(self):
         """Start the next queued flash copy, one at a time."""
         # Ждём и авто-копию из «Моей раздачи», и извлечение/форматирование:
@@ -2164,17 +2341,18 @@ class MainWindow(QMainWindow):
             return
         # Цель определяем сейчас, а не при клике «Скачать»: за время загрузки
         # флешку могли извлечь (тогда self.dst_dir уже указывает на ~/Storage).
-        mount = backend.find_flash_mount()
-        if not mount:
+        target = self._copy_target(slot.copy_dst, backend.find_flash_mount())
+        if target is None:
             self._active_dls.pop(slot_id, None)
-            self._show_banner(
-                _t("Загрузка завершена, но флешка не подключена — скопируем, когда она появится."),
-                kind="info",
-            )
+            if slot.copy_dst:
+                text = _t("Загрузка завершена, но папка {} недоступна — скопируем, когда она появится.").format(slot.copy_dst)
+            else:
+                text = _t("Загрузка завершена, но флешка не подключена — скопируем, когда она появится.")
+            self._show_banner(text, kind="info")
             self._sync_detail_buttons()
             self._start_next_flash_copy()
             return
-        dst_dir = str(Path(mount) / "Movies")
+        dst_dir, chunk_size = target
         try:
             Path(dst_dir).mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -2192,8 +2370,9 @@ class MainWindow(QMainWindow):
             self._start_next_flash_copy()
             return
         slot.phase = "copy"
+        slot.dst_dir = dst_dir
         slot.progress = (0, _t("Подготовка…"))
-        cw = CopyWorker(save_dir, rel_paths, dst_dir, self._flash_chunk_size(mount))
+        cw = CopyWorker(save_dir, rel_paths, dst_dir, chunk_size)
         slot.copy_worker = cw
         self._flash_copy_active = cw
         cw.progress.connect(lambda pct, st, sid=slot_id: self._on_copy_progress(sid, pct, st))
@@ -2221,20 +2400,27 @@ class MainWindow(QMainWindow):
             self.flash_info.style().unpolish(self.flash_info)
             self.flash_info.style().polish(self.flash_info)
 
-        if not mount:
+        manual = self._manual_dst
+        where = manual or mount
+        if not where:
             self.flash_info.setText(_t("Флешка не подключена — копирование пропустим"))
             set_state("off")
             return
         try:
-            usage = shutil.disk_usage(mount)
+            usage = shutil.disk_usage(where)
         except OSError as e:
-            self.flash_info.setText(_t("Ошибка чтения {}: {}").format(mount, e))
+            self.flash_info.setText(_t("Ошибка чтения {}: {}").format(where, e))
             set_state("warn")
             return
-        fs = backend.flash_fstype(mount)
-        label = backend.volume_label(mount) or Path(mount).name or mount
+        if manual:
+            fs = backend.flash_fstype(self._mount_point(manual))
+            head = f"<b>{html.escape(manual)}</b>"
+        else:
+            fs = backend.flash_fstype(mount)
+            label = backend.volume_label(mount) or Path(mount).name or mount
+            head = f"<b>{label}</b> ({mount})"
         text = (
-            f"<b>{label}</b> ({mount})"
+            head
             + (f" · {fs}" if fs else "")
             + f" · {_t('свободно')} <b>{human_bytes(usage.free)}</b> / {human_bytes(usage.total)}"
         )
@@ -2300,10 +2486,14 @@ class MainWindow(QMainWindow):
         if self._copy_running() or self._flash_op is not None or self._flash_copy_queue:
             return
         mount = backend.find_flash_mount()
+        library = self.seed.library
         if not mount:
-            # Флешку вынули — при следующем подключении пробуем заново.
-            self._flash_copy_blocked.clear()
-            return
+            # Флешку вынули — при следующем подключении пробуем заново. Копии
+            # в папку, выбранную вручную, от флешки не зависят и остаются
+            # заблокированными: иначе неудачная копия повторялась бы без конца.
+            self._flash_copy_blocked = {
+                h for h in self._flash_copy_blocked if library.get(h, {}).get("copy_dst")
+            }
         # Торренты, которые сейчас ведёт загрузка со страницы поиска: их копию
         # запустит _on_dl_done. Без этого по завершении загрузки стартовали
         # сразу два потока копирования одного и того же торрента.
@@ -2315,9 +2505,13 @@ class MainWindow(QMainWindow):
                 continue
             if not r["is_seeding"] and r["progress"] < 1.0:
                 continue
-            meta = self.seed.library.get(r["hash"], {})
+            meta = library.get(r["hash"], {})
             if not meta.get("pending_flash_copy"):
                 continue
+            found = self._copy_target(meta.get("copy_dst", ""), mount)
+            if found is None:
+                continue  # флешки (или выбранной папки) сейчас нет — ждём
+            target, chunk_size = found
             handle = self.seed.handles.get(r["hash"])
             if not handle:
                 continue
@@ -2326,7 +2520,6 @@ class MainWindow(QMainWindow):
                 continue
             files = info.files()
             rel_paths = [files.file_path(i) for i in range(files.num_files())]
-            target = str(Path(mount) / "Movies")
             try:
                 Path(target).mkdir(parents=True, exist_ok=True)
             except OSError as e:
@@ -2337,20 +2530,23 @@ class MainWindow(QMainWindow):
             print(f"[flash] auto-copy {r['title'][:60]} → {target}", flush=True)
             self._pending_copy_hash = r["hash"]
             self._pending_copy_title = r["title"]
+            self._pending_copy_dst = meta.get("copy_dst", "")
             self._pending_copy_worker = CopyWorker(
-                meta["save_path"], rel_paths, target, self._flash_chunk_size(mount)
+                meta["save_path"], rel_paths, target, chunk_size
             )
             self._pending_copy_worker.progress.connect(self._on_pending_copy_progress)
             self._pending_copy_worker.done.connect(self._on_pending_copy_done)
             self._pending_copy_worker.failed.connect(self._on_pending_copy_failed)
-            self.lib_copy_phase.setText(_t("Копирую на флешку: {}").format(r['title'][:80]))
+            heading = (
+                _t("Копирую в {}: {}").format(target, r["title"][:80]) if meta.get("copy_dst")
+                else _t("Копирую на флешку: {}").format(r["title"][:80])
+            )
+            self.lib_copy_phase.setText(heading)
             self.lib_copy_bar.setValue(0)
             self.lib_copy_status.setText(_t("Подготовка…"))
             self.lib_copy_box.setVisible(True)
             self._pending_copy_worker.start()
-            self.statusBar().showMessage(
-                _t("Копирую на флешку: {}").format(r['title'][:60]), 5000
-            )
+            self.statusBar().showMessage(heading, 5000)
             return  # одна копия за раз
 
     def _on_pending_copy_progress(self, pct: int, status: str):
@@ -2368,8 +2564,10 @@ class MainWindow(QMainWindow):
         self._pending_copy_worker = None
         if hasattr(self, "lib_copy_box"):
             self.lib_copy_box.setVisible(False)
-        self.statusBar().showMessage(_t("Скопировано на флешку"), 5000)
-        self._notify(_t("Скопировано на флешку"), title)
+        dst = self._pending_copy_dst
+        text = _t("Скопировано в {}").format(dst) if dst else _t("Скопировано на флешку")
+        self.statusBar().showMessage(text, 5000)
+        self._notify(text, title)
         # Копии со страницы поиска, ждавшие своей очереди.
         self._start_next_flash_copy()
 
@@ -2387,9 +2585,13 @@ class MainWindow(QMainWindow):
         else:
             # Баннер, а не статус-бар на 5 секунд: ошибку «нет места» иначе
             # легко не заметить, а сами мы копию больше не повторяем.
+            dst = self._pending_copy_dst
+            text = (
+                _t("Не удалось скопировать «{}» в {}: {}").format(title, dst, err) if dst
+                else _t("Не удалось скопировать на флешку «{}»: {}").format(title, err)
+            )
             self._show_banner(
-                _t("Не удалось скопировать на флешку «{}»: {}").format(title, err)
-                + " " + _t("Повторить — кнопкой «На флешку» во вкладке «Моя раздача».")
+                text + " " + _t("Повторить — кнопкой «На флешку» во вкладке «Моя раздача».")
             )
         self._start_next_flash_copy()
 
@@ -2458,7 +2660,40 @@ class MainWindow(QMainWindow):
         if not backend.open_path(str(save)):
             self._show_banner(_t("Не удалось открыть {}").format(save))
 
+    def _confirm(self, title: str, text: str, action: str, danger: bool = False) -> bool:
+        """Диалог подтверждения с кнопкой действия action и «Отмена» по умолчанию."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning if danger else QMessageBox.Question)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.PlainText)  # в тексте — название раздачи с трекера
+        box.setText(text)
+        yes = box.addButton(action, QMessageBox.DestructiveRole if danger else QMessageBox.AcceptRole)
+        cancel = box.addButton(_t("Отмена"), QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec_()
+        return box.clickedButton() is yes
+
     def _lib_remove(self, info_hash: str, delete_files: bool):
+        # Раньше и кнопка «Удалить + файлы», и клавиша Delete срабатывали
+        # сразу — одно случайное нажатие стирало скачанное.
+        meta = self.seed.library.get(info_hash) or {}
+        title = (meta.get("title") or info_hash[:8])[:120]
+        if delete_files:
+            ok = self._confirm(
+                _t("Удаление"),
+                _t("Удалить «{}» вместе с файлами?\n\nФайлы будут стёрты с диска, восстановить их не получится.").format(title),
+                _t("Удалить + файлы"), danger=True,
+            )
+        else:
+            ok = self._confirm(
+                _t("Удаление"),
+                _t("Убрать «{}» из раздачи?\n\nФайлы останутся в {}.").format(
+                    title, meta.get("save_path", str(STORAGE_DEFAULT))),
+                _t("Убрать из раздачи"),
+            )
+        if not ok:
+            return
         self.seed.remove(info_hash, delete_files=delete_files)
         self._refresh_library()
         msg = _t("Удалено вместе с файлами") if delete_files else _t("Убрано из раздачи")
@@ -2538,8 +2773,12 @@ class MainWindow(QMainWindow):
         total_done = max(1, int(s["progress"] * s["size"])) if s["size"] else 1
         ratio = total_up / total_done if total_done else 0
         self.lib_ratio_val.setText(f"{human_bytes(total_up)} (ratio {ratio:.2f})")
-        pending = self.seed.library.get(hid, {}).get("pending_flash_copy", False)
-        self.lib_pending_val.setText(_t("✓ запланировано") if pending else "—")
+        lib_meta = self.seed.library.get(hid, {})
+        pending = lib_meta.get("pending_flash_copy", False)
+        pending_text = _t("✓ запланировано")
+        if lib_meta.get("copy_dst"):
+            pending_text += f" → {lib_meta['copy_dst']}"
+        self.lib_pending_val.setText(pending_text if pending else "—")
         # Медиа-инфо для самого большого .mkv в папке торрента (один раз, кэшируем)
         self._update_media_info(hid, h, s)
         self.lib_progress_bar.setValue(int(s["progress"] * 100))
@@ -2659,7 +2898,9 @@ class MainWindow(QMainWindow):
             return
         if hid not in self.seed.library:
             return
-        self.seed.set_pending_flash(hid, True)
+        # Повтор неудавшейся копии идёт туда же, куда она шла (флешка либо
+        # папка, выбранная вручную при загрузке).
+        self.seed.set_pending_flash(hid, True, self.seed.library[hid].get("copy_dst", ""))
         self._flash_copy_blocked.discard(hid)  # явная просьба повторить
         self.statusBar().showMessage(
             _t("Запланировано — скопируем при появлении флешки"), 4000
@@ -2701,6 +2942,16 @@ class MainWindow(QMainWindow):
 
     def _on_update_found(self, version: str, url: str, asset_name: str,
                          sha256_url: str = "", minisig_url: str = ""):
+        if backend.install_kind() == "package":
+            # Пакет из AUR и т.п.: файл в /usr/bin нам не заменить (раньше
+            # установка доходила до «Запись на диск: Permission denied»), да и
+            # не должны — иначе менеджер пакетов потеряет его из виду.
+            self._pending_update = None
+            text = _t("Доступна версия v{} (сейчас v{}). TorFlash установлен системным пакетом — обновите его менеджером пакетов (для AUR: yay -S torflash-bin).").format(version, APP_VERSION)
+            self._show_banner(text, kind="info")
+            if self.tray:
+                self.tray.showMessage(APP_NAME, text, QSystemTrayIcon.Information, 8000)
+            return
         self._pending_update = (version, url, asset_name, sha256_url, minisig_url)
         self._show_banner(
             _t("Доступна версия v{} (сейчас v{}). Установить: «Настройки» → «Установить обновление» или меню значка в трее. Бинарник заменится, приложение перезапустится.").format(version, APP_VERSION),
@@ -2723,13 +2974,15 @@ class MainWindow(QMainWindow):
     def _install_pending_update(self):
         if not self._pending_update:
             return
-        if not getattr(sys, "frozen", False):
+        if backend.install_kind() == "source":
             self._show_banner(
                 _t("Запущена python-версия — обновление возможно только для бинарника. Запустите через ярлык TorFlash и попробуйте снова.")
             )
             return
         version, url, _, sha256_url, minisig_url = self._pending_update
-        binary_dir = str(Path(sys.executable).parent)
+        # Для AppImage заменяется сам файл образа: sys.executable там лежит
+        # внутри смонтированного образа, доступного только для чтения.
+        binary_dir = str(Path(backend.update_target()).parent)
         self._update_dl = UpdateDownloader(url, binary_dir, sha256_url, minisig_url)
         self._updating = True
         self.progress_phase.setText(_t("Обновление до v{}").format(version))
@@ -2751,7 +3004,7 @@ class MainWindow(QMainWindow):
     def _on_update_dl_done(self, new_path: str):
         self._updating = False
         self.progress_box.setVisible(False)
-        current = str(Path(sys.executable))
+        current = str(Path(backend.update_target()))
         self._show_banner(
             _t("Обновление установлено. Перезапуск…"),
             kind="info",

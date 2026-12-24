@@ -28,7 +28,7 @@ def copy_mod():
 @pytest.fixture
 def dl_mod(monkeypatch):
     with real_worker_module("torflash.session.download_worker") as mod:
-        monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(mod.DownloadWorker, "_pause", lambda self, _s: None)
         yield mod
 
 
@@ -168,8 +168,8 @@ class _Seed:
     def get_handle(self, _hash):
         return self.handle
 
-    def set_pending_flash(self, *_a):
-        pass
+    def set_pending_flash(self, *args):
+        self.pending = args
 
     def update_metadata(self, _hash):
         pass
@@ -202,3 +202,31 @@ class TestDownloadWorker:
         assert worker.failed.emitted == []
         assert worker.done.emitted == [("/tmp/x", ["movie.mkv"], "a" * 40)]
         assert seed.completed == ["a" * 40]
+
+    def test_manual_copy_folder_is_stored_with_the_torrent(self, dl_mod):
+        seed = _Seed(_Handle([_Status(), _Status(progress=1.0, is_seeding=True, state=5)]))
+        worker = dl_mod.DownloadWorker(
+            seed, "magnet:?xt=urn:btih:" + "a" * 40, "/tmp/x",
+            mark_pending_flash=True, copy_dst="/mnt/nas/Movies")
+        worker.run()
+        assert seed.pending == ("a" * 40, True, "/mnt/nas/Movies")
+
+    def test_cancel_and_stop_interrupt_the_wait_at_once(self):
+        import time
+        # Без подмены _pause: проверяем саму паузу. Раньше отмена и выход из
+        # приложения ждали конца time.sleep.
+        with real_worker_module("torflash.session.download_worker") as mod:
+            for method in ("cancel", "stop"):
+                worker = mod.DownloadWorker(_Seed(_Handle([_Status()])), "magnet:?x", "/tmp/x")
+                getattr(worker, method)()
+                started = time.monotonic()
+                worker._pause(5)
+                assert time.monotonic() - started < 0.5
+
+    def test_cancel_during_download_removes_the_torrent(self, dl_mod):
+        seed = _Seed(_Handle([_Status()]))
+        worker = dl_mod.DownloadWorker(seed, "magnet:?xt=urn:btih:" + "a" * 40, "/tmp/x")
+        worker.cancel()
+        worker.run()
+        assert seed.removed == [("a" * 40, True)]
+        assert len(worker.failed.emitted) == 1 and worker.done.emitted == []

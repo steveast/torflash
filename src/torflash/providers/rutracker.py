@@ -7,6 +7,8 @@ from html import unescape
 
 import requests
 
+from torflash.i18n import _t
+
 from .base import Provider, HEADERS
 
 MIRRORS = [
@@ -48,10 +50,21 @@ LEECH_RE = re.compile(r'<b class="leechmed[^"]*">(\d+)</b>')
 DATE_RE = re.compile(r'data-ts_text="(\d+)"')
 TAG_RE = re.compile(r"<[^>]+>")
 MAGNET_RE = re.compile(r'href="(magnet:\?[^"]+)"')
+# Признаки страницы для гостя: форма входа есть, имени вошедшего в шапке нет.
+LOGIN_FORM_RE = re.compile(r'name=["\']login_password["\']')
+LOGGED_IN_RE = re.compile(r'id=["\']logged-in-username["\']')
+CAPTCHA_RE = re.compile(r'name=["\']cap_sid["\']')
 
 
 def _strip_tags(html: str) -> str:
     return unescape(TAG_RE.sub("", html).replace("\xa0", " ")).strip()
+
+
+def _is_guest_page(html: str) -> bool:
+    """Трекер отдал страницу для неавторизованного (сессия протухла или её
+    сбросили на сервере). В такой странице нет строк выдачи, и без проверки
+    поиск молча показывал «Найдено: 0»."""
+    return bool(LOGIN_FORM_RE.search(html)) and not LOGGED_IN_RE.search(html)
 
 
 def _parse(html: str, base: str) -> list[dict]:
@@ -125,6 +138,7 @@ class RuTrackerProvider(Provider):
             "login": "Вход",
         }
         last_err = None
+        captcha = False
         for base in MIRRORS:
             try:
                 r = s.post(f"{base}/login.php", data=data, timeout=timeout)
@@ -133,23 +147,46 @@ class RuTrackerProvider(Provider):
                     self._session = s
                     self._base = base
                     return s
+                captcha = captcha or bool(CAPTCHA_RE.search(r.text))
             except requests.RequestException as e:
                 last_err = e
         if last_err:
-            raise RuntimeError(f"RuTracker login failed: {last_err}")
-        raise RuntimeError("Не удалось войти в RuTracker — проверьте логин/пароль")
+            raise RuntimeError(_t("RuTracker: не удалось войти: {}").format(last_err))
+        if captcha:
+            raise RuntimeError(_t(
+                "RuTracker просит ввести код с картинки — войдите на сайт через "
+                "браузер и повторите поиск позже"
+            ))
+        raise RuntimeError(_t("Не удалось войти в RuTracker — проверьте логин/пароль"))
+
+    def _tracker_page(self, params: dict, timeout: float) -> str:
+        s = self._login(timeout)
+        r = s.post(f"{self._base}/tracker.php", data=params, timeout=timeout)
+        r.raise_for_status()
+        return r.text
 
     def search(self, query: str, category: int = 0, timeout: float = 10, proxy: str = "") -> list[dict]:
         if not self.configured:
-            raise RuntimeError("RuTracker: не заданы логин/пароль (Настройки)")
-        s = self._login(timeout)
+            raise RuntimeError(_t("RuTracker: не заданы логин/пароль (Настройки)"))
         params: dict = {"nm": query}
         native = _RUTOR_TO_RT_FORUM.get(category)
         if native:
             params["f"] = str(native)
-        r = s.post(f"{self._base}/tracker.php", data=params, timeout=timeout)
-        r.raise_for_status()
-        return _parse(r.text, self._base)
+        html = self._tracker_page(params, timeout)
+        results = _parse(html, self._base)
+        # Строки выдачи есть только у вошедшего, поэтому на гостевую страницу
+        # проверяем лишь пустой ответ.
+        if not results and _is_guest_page(html):
+            # Сессия протухла: входим заново и повторяем запрос один раз.
+            self._session = None
+            html = self._tracker_page(params, timeout)
+            results = _parse(html, self._base)
+            if not results and _is_guest_page(html):
+                self._session = None
+                raise RuntimeError(_t(
+                    "RuTracker не принял сессию — проверьте логин/пароль в настройках"
+                ))
+        return results
 
     def fetch_magnet(self, page_url: str, timeout: float = 10) -> str:
         """Получить magnet-ссылку со страницы раздачи."""

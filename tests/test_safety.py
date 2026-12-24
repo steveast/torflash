@@ -160,3 +160,30 @@ class TestCliImports:
         import torflash_cli
         assert hasattr(torflash_cli, "cmd_search")
         assert hasattr(torflash_cli, "main")
+
+
+class TestNoShadowingImports:
+    def test_functions_do_not_reimport_module_level_names(self):
+        # `from x import QTimer` внутри функции делает имя локальным для ВСЕЙ
+        # функции: любое обращение к нему выше этой строки падает с
+        # UnboundLocalError уже при запуске. Модули с Qt тестами не
+        # исполняются (в CI нет PyQt5), поэтому ловим статически.
+        import ast
+        src = Path(__file__).resolve().parent.parent / "src"
+        found = []
+        for path in sorted(src.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            top = set()
+            for node in tree.body:
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    top.update((a.asname or a.name).split(".")[0] for a in node.names)
+            for fn in ast.walk(tree):
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for node in ast.walk(fn):
+                    if isinstance(node, (ast.Import, ast.ImportFrom)):
+                        for a in node.names:
+                            name = (a.asname or a.name).split(".")[0]
+                            if name in top:
+                                found.append(f"{path.relative_to(src)}:{node.lineno} {fn.name}() re-imports {name}")
+        assert found == []

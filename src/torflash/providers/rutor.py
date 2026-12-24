@@ -50,6 +50,46 @@ def _strip_tags(html: str) -> str:
     return unescape(TAG_RE.sub("", html).replace("\xa0", " ")).strip()
 
 
+# Месяцы в листинге rutor: «16 Май 26», в зеркалах встречается и «мая».
+_MONTHS = {
+    "янв": 1, "фев": 2, "мар": 3, "апр": 4, "май": 5, "мая": 5, "июн": 6,
+    "июл": 7, "авг": 8, "сен": 9, "окт": 10, "ноя": 11, "дек": 12,
+}
+
+
+def _iso_date(text: str) -> str:
+    """«16 Май 26» → «2026-05-16», как у остальных источников.
+
+    В исходном виде колонка «Дата» сортировалась как текст: сначала по числу
+    месяца, затем по алфавиту названий месяцев. Нераспознанное значение
+    возвращается как есть."""
+    parts = text.split()
+    if len(parts) != 3:
+        return text
+    day, month, year = parts
+    num = _MONTHS.get(month[:3].lower())
+    if not (num and day.isdigit() and year.isdigit()):
+        return text
+    year_num = int(year)
+    if year_num < 100:
+        year_num += 2000
+    if not 1 <= int(day) <= 31:
+        return text
+    return f"{year_num:04d}-{num:02d}-{int(day):02d}"
+
+
+def search_url(base: str, query: str, category: int = 0) -> str:
+    """Адрес поиска. Запрос — один сегмент пути, поэтому «/» в нём недопустим:
+    quote() по умолчанию его не кодирует, и «AC/DC» превращался в два
+    сегмента — сайт искал только «DC» (а с категорией получал чужой параметр).
+    Косую черту заменяем пробелом: поисковик rutor всё равно делит по словам."""
+    words = " ".join(query.replace("/", " ").replace("\\", " ").split())
+    encoded = quote(words, safe="")
+    if category:
+        return f"{base}/search/0/{category}/000/0/{encoded}"
+    return f"{base}/search/{encoded}"
+
+
 def _parse(html: str, base: str) -> list[dict]:
     results = []
     for row in ROW_RE.findall(html):
@@ -71,7 +111,7 @@ def _parse(html: str, base: str) -> list[dict]:
                 dl_url = "https:" + dl_url
         results.append({
             "provider": "rutor",
-            "date": _strip_tags(cells[0]),
+            "date": _iso_date(_strip_tags(cells[0])),
             "title": _strip_tags(title_m.group(1)),
             "size": _strip_tags(cells[-2]),
             "seeds": seed_m.group(1) if seed_m else "0",
@@ -92,10 +132,7 @@ class RutorProvider(Provider):
         last_err = None
         proxies = {"http": proxy, "https": proxy} if proxy else {}
         for base in MIRRORS:
-            if category:
-                url = f"{base}/search/0/{category}/000/0/{quote(query)}"
-            else:
-                url = f"{base}/search/{quote(query)}"
+            url = search_url(base, query, category)
             try:
                 r = requests.get(url, headers=HEADERS, timeout=timeout, proxies=proxies)
                 r.raise_for_status()

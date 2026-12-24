@@ -9,6 +9,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from torflash.config import APP_NAME, APP_VERSION, GITHUB_REPO, _proxies
 from torflash.i18n import _t
 from torflash.helpers import _version_tuple
+from torflash.platform import backend
 from torflash.update.assets import select_platform_asset
 
 
@@ -35,7 +36,11 @@ class UpdateChecker(QThread):
                 return
             assets = data.get("assets", [])
             url_by_name = {a.get("name", ""): a.get("browser_download_url", "") for a in assets}
-            asset = select_platform_asset(assets, sys.platform)
+            # Из AppImage обновляемся только на AppImage: «голый» бинарник
+            # встал бы на место образа.
+            asset = select_platform_asset(
+                assets, sys.platform, appimage=backend.install_kind() == "appimage"
+            )
             if asset is None:
                 self.failed.emit(_t("Не найден бинарный asset в релизе"))
                 return

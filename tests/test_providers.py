@@ -231,3 +231,181 @@ class TestSizeParser:
     def test_parse_comma(self):
         from torflash.helpers import parse_size_text
         assert parse_size_text("1,5 GB") == int(1.5 * 1024**3)
+
+
+class TestRutorSearchUrl:
+    def test_slash_does_not_split_the_query_into_path_segments(self):
+        from torflash.providers.rutor import search_url
+        # quote() по умолчанию оставлял «/», и сайт искал только «DC».
+        assert search_url("https://rutor.info", "AC/DC live") == "https://rutor.info/search/AC%20DC%20live"
+
+    def test_category_url(self):
+        from torflash.providers.rutor import search_url
+        assert search_url("https://rutor.info", "a/b", 4) == "https://rutor.info/search/0/4/000/0/a%20b"
+
+    def test_other_reserved_characters_are_encoded(self):
+        from torflash.providers.rutor import search_url
+        url = search_url("https://rutor.info", "Fast & Furious 50%? #1")
+        assert url == "https://rutor.info/search/Fast%20%26%20Furious%2050%25%3F%20%231"
+
+    def test_cyrillic(self):
+        from torflash.providers.rutor import search_url
+        assert search_url("http://x", "Брат 2").endswith("/search/%D0%91%D1%80%D0%B0%D1%82%202")
+
+
+class TestRutorDates:
+    def test_listing_date_becomes_iso(self):
+        from torflash.providers.rutor import _iso_date
+        assert _iso_date("16 Май 26") == "2026-05-16"
+        assert _iso_date("16\xa0Май\xa026") == "2026-05-16"
+        assert _iso_date("06 Янв 09") == "2009-01-06"
+        assert _iso_date("1 дек 2025") == "2025-12-01"
+
+    def test_every_month(self):
+        from torflash.providers.rutor import _iso_date
+        names = ["Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"]
+        assert [_iso_date(f"05 {n} 24") for n in names] == [f"2024-{m:02d}-05" for m in range(1, 13)]
+
+    def test_unknown_text_is_kept(self):
+        from torflash.providers.rutor import _iso_date
+        for text in ("вчера", "", "32 Май 26", "16 Foo 26"):
+            assert _iso_date(text) == text
+
+    def test_parsed_dates_sort_chronologically(self):
+        from torflash.providers.rutor import _parse
+        html = (FIXTURES / "rutor_search.html").read_text(encoding="utf-8")
+        dates = [r["date"] for r in _parse(html, "https://rutor.info")]
+        # Формат как у остальных источников — и текстовая сортировка колонки
+        # совпадает с хронологической.
+        assert all(len(d) == 10 and d[4] == "-" and d[7] == "-" for d in dates)
+        assert "2026-05-16" in dates
+
+
+RT_ROW = """
+<tr class="tCenter hl-tr" data-topic_id="6543210">
+ <td class="t-title"><a data-topic_id="6543210" class="med tLink tt-text ts-text hl-tags bold"
+     href="viewtopic.php?t=6543210">Фильм / Movie (2024) BDRip 1080p</a></td>
+ <td class="tor-size"><a class="small tr-dl dl-stub" href="dl.php?t=6543210">4.37 GB</a></td>
+ <td><b class="seedmed">15</b></td><td><b class="leechmed">3</b></td>
+ <td data-ts_text="1700000000"><p>14-Ноя-23</p></td>
+</tr>
+"""
+RT_LOGGED_IN = '<a id="logged-in-username" href="profile.php">user</a>'
+RT_RESULTS = f"<html>{RT_LOGGED_IN}<table>{RT_ROW}</table></html>"
+RT_NOTHING_FOUND = f"<html>{RT_LOGGED_IN}<p>Не найдено</p></html>"
+RT_GUEST = ('<html><form id="login-form-full" action="login.php" method="post">'
+            '<input type="text" name="login_username"><input type="password" name="login_password">'
+            '</form></html>')
+RT_CAPTCHA = RT_GUEST.replace("</form>", '<input type="hidden" name="cap_sid" value="x"></form>')
+
+
+class _RtResponse:
+    def __init__(self, text):
+        self.text = text
+
+    def raise_for_status(self):
+        pass
+
+
+class _RtSession:
+    """Подделка requests.Session: логин выдаёт cookie, tracker.php отдаёт
+    заранее заготовленные страницы по очереди."""
+
+    def __init__(self, pages, login_ok=True, login_page="ok"):
+        import types
+        self.pages = list(pages)
+        self.login_ok = login_ok
+        self.login_page = login_page
+        self.headers = {}
+        self.proxies = {}
+        self.cookies = []
+        self.posts = []
+        self._cookie = types.SimpleNamespace(name="bb_session")
+
+    def post(self, url, data=None, timeout=None):
+        self.posts.append(url.rsplit("/", 1)[-1])
+        if url.endswith("login.php"):
+            if self.login_ok:
+                self.cookies = [self._cookie]
+            return _RtResponse(self.login_page)
+        return _RtResponse(self.pages.pop(0))
+
+
+def _rutracker(monkeypatch, *sessions):
+    from torflash.providers import rutracker
+    queue = list(sessions)
+    monkeypatch.setattr(rutracker.requests, "Session", lambda: queue.pop(0))
+    provider = rutracker.RuTrackerProvider()
+    provider.set_credentials("user", "secret")
+    return provider
+
+
+class TestRuTrackerParser:
+    def test_row_is_parsed(self):
+        from torflash.providers.rutracker import _parse
+        (r,) = _parse(RT_RESULTS, "https://rutracker.org/forum")
+        assert r["provider"] == "rutracker"
+        assert r["title"] == "Фильм / Movie (2024) BDRip 1080p"
+        assert r["size"] == "4.37 GB"
+        assert (r["seeds"], r["leech"]) == ("15", "3")
+        assert r["date"] == "2023-11-14" or r["date"] == "2023-11-15"  # зависит от часового пояса
+        assert r["torrent_url"] == "https://rutracker.org/forum/dl.php?t=6543210"
+        assert r["page"] == "https://rutracker.org/forum/viewtopic.php?t=6543210"
+        assert r["magnet"] == ""
+
+    def test_guest_page_is_recognised(self):
+        from torflash.providers.rutracker import _is_guest_page
+        assert _is_guest_page(RT_GUEST) is True
+        assert _is_guest_page(RT_RESULTS) is False
+        # У вошедшего форма входа в разметке тоже встречается — решает шапка.
+        assert _is_guest_page(RT_LOGGED_IN + RT_GUEST) is False
+        assert _is_guest_page(RT_NOTHING_FOUND) is False
+
+
+class TestRuTrackerSession:
+    def test_search_returns_results(self, monkeypatch):
+        first = _RtSession([RT_RESULTS])
+        provider = _rutracker(monkeypatch, first)
+        assert len(provider.search("movie")) == 1
+        assert first.posts == ["login.php", "tracker.php"]
+
+    def test_expired_session_logs_in_again_instead_of_showing_nothing(self, monkeypatch):
+        # Сессия протухла: сайт отдаёт страницу входа, строк выдачи в ней нет.
+        # Раньше это выглядело как «Найдено: 0».
+        stale, fresh = _RtSession([RT_RESULTS, RT_GUEST]), _RtSession([RT_RESULTS])
+        provider = _rutracker(monkeypatch, stale, fresh)
+        assert len(provider.search("first")) == 1
+        assert len(provider.search("second")) == 1
+        assert stale.posts == ["login.php", "tracker.php", "tracker.php"]
+        assert fresh.posts == ["login.php", "tracker.php"]
+
+    def test_rejected_session_is_an_error_not_an_empty_list(self, monkeypatch):
+        import pytest
+        provider = _rutracker(monkeypatch, _RtSession([RT_GUEST]), _RtSession([RT_GUEST]))
+        with pytest.raises(RuntimeError, match="не принял сессию"):
+            provider.search("movie")
+        assert provider._session is None  # следующий поиск начнёт со входа
+
+    def test_honest_empty_result_is_not_retried(self, monkeypatch):
+        only = _RtSession([RT_NOTHING_FOUND])
+        provider = _rutracker(monkeypatch, only)
+        assert provider.search("zzzz") == []
+        assert only.posts == ["login.php", "tracker.php"]
+
+    def test_wrong_password(self, monkeypatch):
+        import pytest
+        provider = _rutracker(monkeypatch, _RtSession([], login_ok=False, login_page=RT_GUEST))
+        with pytest.raises(RuntimeError, match="проверьте логин/пароль"):
+            provider.search("movie")
+
+    def test_captcha_is_named(self, monkeypatch):
+        import pytest
+        provider = _rutracker(monkeypatch, _RtSession([], login_ok=False, login_page=RT_CAPTCHA))
+        with pytest.raises(RuntimeError, match="код с картинки"):
+            provider.search("movie")
+
+    def test_missing_credentials(self):
+        import pytest
+        from torflash.providers.rutracker import RuTrackerProvider
+        with pytest.raises(RuntimeError, match="не заданы логин/пароль"):
+            RuTrackerProvider().search("movie")

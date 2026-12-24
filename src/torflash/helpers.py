@@ -79,12 +79,24 @@ def _result_id(r: dict) -> str:
     """Стабильный идентификатор результата поиска / элемента очереди загрузки.
 
     Magnet — самый надёжный (есть info_hash), но у NNM-провайдера magnet пустой
-    до момента скачивания .torrent. Фолбэк — провайдер + страница торрента."""
+    до момента скачивания .torrent. Фолбэк — провайдер + страница торрента.
+
+    Идентификатор, закреплённый pin_result_id(), важнее: magnet может появиться
+    уже после старта загрузки (его достают со страницы раздачи), а ключ слота
+    загрузки при этом меняться не должен."""
     if not r:
         return ""
+    if r.get("_rid"):
+        return r["_rid"]
     if r.get("magnet"):
         return r["magnet"]
     return f'{r.get("provider","")}::{r.get("page","") or r.get("torrent_url","")}'
+
+
+def pin_result_id(r: dict) -> str:
+    """Закрепляет идентификатор результата на всё время его жизни."""
+    r["_rid"] = _result_id(r)
+    return r["_rid"]
 
 
 def _current_user() -> str:
@@ -230,6 +242,92 @@ def restore_system_library_path(environ=None, frozen: "bool | None" = None) -> b
     else:
         return False
     return True
+
+
+def install_kind(environ=None, executable: "str | None" = None,
+                 frozen: "bool | None" = None,
+                 dir_writable: "bool | None" = None) -> str:
+    """Как установлено приложение — от этого зависит, чем его обновлять.
+
+    "source"   — запуск из исходников: обновлять нечего;
+    "appimage" — AppImage: обновление заменяет сам файл .AppImage, а не
+                 бинарник внутри смонтированного образа (тот только для чтения);
+    "package"  — заменяемый файл лежит в каталоге без права записи (/usr/bin
+                 из AUR, AppImage в /opt): его обновляет менеджер пакетов;
+    "binary"   — обычный бинарник в каталоге пользователя."""
+    import sys
+
+    env = os.environ if environ is None else environ
+    if frozen is None:
+        frozen = bool(getattr(sys, "frozen", False))
+    if not frozen:
+        return "source"
+    exe = executable or sys.executable
+    image = appimage_path(env, exe)
+    target = image or exe
+    if dir_writable is None:
+        dir_writable = os.access(os.path.dirname(os.path.abspath(target)), os.W_OK)
+    if not dir_writable:
+        return "package"
+    return "appimage" if image else "binary"
+
+
+def appimage_path(environ=None, executable: "str | None" = None) -> str:
+    """Путь к файлу .AppImage, из которого запущено приложение ('' — не AppImage).
+
+    Одной переменной APPIMAGE мало: её наследует всё, что запущено из чужого
+    AppImage (например, из терминала AppImage-редактора). Поэтому проверяем,
+    что наш исполняемый файл лежит внутри смонтированного образа ($APPDIR)."""
+    import sys
+
+    env = os.environ if environ is None else environ
+    image = env.get("APPIMAGE") or ""
+    appdir = env.get("APPDIR") or ""
+    if not image or not appdir:
+        return ""
+    exe = os.path.realpath(executable or sys.executable)
+    root = os.path.realpath(appdir)
+    if exe != root and not exe.startswith(root.rstrip(os.sep) + os.sep):
+        return ""
+    return image
+
+
+def desktop_exec_arg(arg: str) -> str:
+    """Аргумент для ключа Exec в .desktop-файле (Desktop Entry Specification).
+
+    Путь с пробелом или спецсимволом без кавычек распадается на несколько
+    аргументов. Правила: аргумент в двойных кавычках, внутри перед двойной
+    кавычкой, обратной кавычкой, знаком доллара и обратной косой чертой
+    ставится обратная косая черта; затем каждая обратная косая удваивается
+    (правило строковых значений файла), а знак процента — признак подстановки
+    — пишется дважды."""
+    if not re.search(r'[\s"\'\\><~|&;$*?#()`%]', arg):
+        return arg
+    quoted = re.sub(r'(["`$\\])', r"\\\1", arg)
+    quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
+    return f'"{quoted}"'
+
+
+def desktop_exec_program(value: str) -> str:
+    """Программа (первый аргумент) из значения ключа Exec — обратное к
+    desktop_exec_arg(). Понимает и записи без кавычек от прежних версий."""
+    value = value.replace("\\\\", "\\").lstrip()
+    if not value.startswith('"'):
+        parts = value.split(None, 1)
+        return parts[0].replace("%%", "%") if parts else ""
+    out = []
+    i = 1
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value):
+            out.append(value[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out).replace("%%", "%")
 
 
 PART_SUFFIX_RE = re.compile(r"(-\d{3}|\.part\d{3}|\.\d{1,2})$")

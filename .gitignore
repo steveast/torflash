@@ -8,3 +8,8 @@ dist/
 *.egg-info/
 .DS_Store
 .env
+
+# Инструменты сборки AppImage (scripts/build-appimage.sh качает их сам)
+scripts/appimagetool
+scripts/appimage-runtime
+scripts/*.tmp

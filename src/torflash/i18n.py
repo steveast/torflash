@@ -18,7 +18,6 @@ _EN: dict[str, str] = {
     # -- flash check tooltip --
     "Загрузка всегда идёт в ~/Storage. При включении дополнительно копируем на флешку в /Movies с разбиением для FAT32.": "Download always goes to ~/Storage. When enabled, additionally copies to the flash drive in /Movies with FAT32 splitting.",
     "Папка, куда дополнительно копируем (флешка)": "Folder for additional copy (flash drive)",
-    "Выбрать папку вручную": "Choose folder manually",
     "Найти флешку заново": "Re-detect flash drive",
     "Безопасно извлечь флешку": "Safely eject flash drive",
     # -- library tab --
@@ -161,7 +160,6 @@ _EN: dict[str, str] = {
     "Поиск не удался: ": "Search failed: ",
     "Флешка не обнаружена — выключаю": "Flash drive not detected \u2014 disabling",
     "Куда копировать": "Copy destination",
-    "Папка: {}": "Folder: {}",
     "Найдена флешка: {}": "Flash drive found: {}",
     "Флешка не обнаружена": "Flash drive not detected",
     "Идёт загрузка — дождитесь завершения перед извлечением": "Download in progress \u2014 wait for it to finish before ejecting",
@@ -298,6 +296,42 @@ _EN: dict[str, str] = {
     # -- tray / updates --
     "Системный трей недоступен — при закрытии окна приложение завершается": "No system tray available — closing the window quits the application",
     "Доступна версия v{} (сейчас v{}). Установить: «Настройки» → «Установить обновление» или меню значка в трее. Бинарник заменится, приложение перезапустится.": "Version v{} is available (current v{}). To install: Settings → “Install update”, or the tray icon menu. The binary will be replaced and the app restarted.",
+    # -- v1.11.3: manual copy folder --
+    "Выбрать папку вручную — копия загрузок пойдёт в неё, а не на флешку": "Choose a folder manually — downloads will be copied there instead of the flash drive",
+    "Копия загрузок — в папку: {}": "Downloads will be copied to: {}",
+    "Скопировано в {}. Оригинал в ~/Storage, раздаётся.": "Copied to {}. Original in ~/Storage, seeding.",
+    "Копирование завершено": "Copy complete",
+    "Копирую в {}: {}": "Copying to {}: {}",
+    "Скопировано в {}": "Copied to {}",
+    "Не удалось скопировать «{}» в {}: {}": "Failed to copy “{}” to {}: {}",
+    "Загрузка завершена, но папка {} недоступна — скопируем, когда она появится.": "Download finished, but the folder {} is unavailable — it will be copied once the folder appears.",
+    # -- library: removal confirmation --
+    "Удаление": "Removal",
+    "Удалить «{}» вместе с файлами?\n\nФайлы будут стёрты с диска, восстановить их не получится.": "Remove “{}” together with its files?\n\nThe files will be erased from the disk and cannot be restored.",
+    "Убрать «{}» из раздачи?\n\nФайлы останутся в {}.": "Remove “{}” from seeding?\n\nThe files will stay in {}.",
+    "Убрать из раздачи": "Remove from seeding",
+    # -- magnet --
+    "Получаю magnet…": "Fetching magnet…",
+    "У этого источника нет magnet — используйте «Скачать»": "This source has no magnet — use “Download”",
+    # -- RuTracker --
+    "RuTracker: не заданы логин/пароль (Настройки)": "RuTracker: username/password not set (Settings)",
+    "RuTracker: не удалось войти: {}": "RuTracker: login failed: {}",
+    "RuTracker просит ввести код с картинки — войдите на сайт через браузер и повторите поиск позже": "RuTracker asks for a captcha — sign in on the website in a browser and retry the search later",
+    "Не удалось войти в RuTracker — проверьте логин/пароль": "Could not sign in to RuTracker — check the username/password",
+    "RuTracker не принял сессию — проверьте логин/пароль в настройках": "RuTracker rejected the session — check the username/password in Settings",
+    # -- updater: packaged installs, integrity --
+    "Доступна версия v{} (сейчас v{}). TorFlash установлен системным пакетом — обновите его менеджером пакетов (для AUR: yay -S torflash-bin).": "Version v{} is available (current v{}). TorFlash is installed from a system package — update it with your package manager (AUR: yay -S torflash-bin).",
+    "В релизе нет контрольной суммы (.sha256) — установка отменена. Обновитесь вручную с GitHub.": "The release has no checksum (.sha256) — installation cancelled. Update manually from GitHub.",
+    "Не удалось прочитать контрольную сумму релиза": "Could not read the release checksum",
+    "Контрольная сумма не совпала — файл повреждён или подменён. Установка отменена.": "Checksum mismatch — the file is corrupted or tampered with. Installation cancelled.",
+    "Нет подписи (.minisig) в релизе — установка отменена.": "The release has no signature (.minisig) — installation cancelled.",
+    "Подпись неверна — файл подменён или ключ не совпал. Установка отменена.": "Invalid signature — the file was tampered with or the key does not match. Installation cancelled.",
+    "Не удалось скачать подпись: {}": "Failed to download the signature: {}",
+    # -- session / workers --
+    "небезопасный путь, пропущено": "unsafe path, skipped",
+    "Ошибка: торрент не добавлен": "Error: the torrent was not added",
+    "Порты {}–{} заняты (другой торрент-клиент?). Слушаю случайный порт — входящие соединения могут не работать.": "Ports {}–{} are busy (another torrent client?). Listening on a random port — incoming connections may not work.",
+    "Порт {} занят (другой торрент-клиент?) — слушаю {}.": "Port {} is busy (another torrent client?) — listening on {}.",
     # -- misc --
     "Готово": "Done",
     "ошибка": "error",
@@ -312,16 +346,27 @@ def _t(text: str) -> str:
     return _EN.get(text, text)
 
 
+# Названия состояний libtorrent (индекс = torrent_status.state) — исходные
+# русские строки. Переводить их при импорте нельзя: язык выставляется позже,
+# в MainWindow, и список навсегда оставался русским. Перевод — в dl_state().
 DL_STATES = [
-    _t("в очереди"),
-    _t("проверка"),
-    _t("получение метаданных"),
-    _t("скачивание"),
-    _t("завершено"),
-    _t("раздача"),
-    _t("выделение места"),
-    _t("проверка fastresume"),
+    "в очереди",
+    "проверка",
+    "получение метаданных",
+    "скачивание",
+    "завершено",
+    "раздача",
+    "выделение места",
+    "проверка fastresume",
 ]
+
+
+def dl_state(state) -> str:
+    """Название состояния торрента на текущем языке интерфейса."""
+    idx = int(state)
+    if 0 <= idx < len(DL_STATES):
+        return _t(DL_STATES[idx])
+    return str(state)
 
 
 def set_language(lang: str):

@@ -94,7 +94,10 @@ jobs:
 
       # Подпись minisign активна только когда задан secret MINISIGN_KEY
       # (приватный ключ). Без него шаг no-op — остаётся SHA-256.
+      # Только на тегах: в сборке пул-реквеста ключ релиза не нужен, а попав
+      # в окружение шага, он был бы доступен коду из ветки PR.
       - name: Sign artifacts (minisign)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
@@ -173,7 +176,9 @@ jobs:
           Get-Content dist\TorFlash.exe.sha256
 
       # Подпись minisign активна только при заданном secret MINISIGN_KEY.
+      # Только на тегах — как и в Linux-джобе.
       - name: Sign artifact (minisign)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
         run: |
