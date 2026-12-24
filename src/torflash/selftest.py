@@ -49,7 +49,12 @@ def _check_libtorrent() -> str:
 def _check_qt() -> str:
     from PyQt5 import QtGui, QtWidgets  # noqa: F401
     from PyQt5.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
-    return f"PyQt {PYQT_VERSION_STR}, Qt {QT_VERSION_STR}"
+    detail = f"PyQt {PYQT_VERSION_STR}, Qt {QT_VERSION_STR}"
+    if sys.platform.startswith("linux"):
+        # Форматирование флешки идёт через D-Bus (UDisks2 Block.Format).
+        from PyQt5 import QtDBus  # noqa: F401
+        detail += ", QtDBus"
+    return detail
 
 
 def _check_http_and_crypto() -> str:
@@ -68,6 +73,37 @@ def _check_http_and_crypto() -> str:
         Ed25519PublicKey.from_public_bytes(raw[10:42])
         detail += ", minisign key loads"
     return detail
+
+
+def _check_socks_proxy() -> str:
+    """В настройках предлагается прокси socks5:// — без PySocks любой запрос
+    через него падает с «Missing dependencies for SOCKS support»."""
+    import requests
+    import socks
+
+    session = requests.Session()
+    # Адаптер создаётся без сети; при отсутствии PySocks здесь InvalidSchema.
+    session.get_adapter("https://example.invalid").proxy_manager_for("socks5h://127.0.0.1:9")
+    return f"PySocks {socks.__version__}"
+
+
+def _check_child_environment() -> str:
+    """Дочерним процессам (udisksctl, mkvmerge, xdg-open, notify-send) не должен
+    доставаться путь к библиотекам сборки: с ним системные утилиты на более
+    новом дистрибутиве подхватывают наши старые libstdc++/glib и не стартуют.
+    Точка входа чистит окружение до самопроверки (helpers.restore_system_library_path)."""
+    import os
+
+    bundle = getattr(sys, "_MEIPASS", None)
+    if not bundle:
+        return "not a bundle, nothing to clean"
+    for var in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+        value = os.environ.get(var, "")
+        if bundle in value.split(os.pathsep):
+            if sys.platform.startswith("linux"):
+                raise RuntimeError(f"{var} still points into the bundle: {value}")
+            return f"{var} kept ({sys.platform})"
+    return "library path is not leaked to child processes"
 
 
 def _check_app_modules() -> str:
@@ -127,6 +163,8 @@ def default_checks() -> list[Check]:
         ("libtorrent", _check_libtorrent),
         ("PyQt5", _check_qt),
         ("requests + cryptography", _check_http_and_crypto),
+        ("SOCKS proxy", _check_socks_proxy),
+        ("child process environment", _check_child_environment),
         ("application modules", _check_app_modules),
         ("assets", _check_assets),
         ("Qt application", _check_qt_application),

@@ -38,8 +38,8 @@ A cross-platform desktop app in PyQt5 (Linux, Windows, macOS). Downloads via `li
 - 📊 **Daily stats** — today's and all-time download/upload totals (90-day retention)
 
 ### Flash drive
-- 💾 **Auto-detect** USB at `/run/media/$USER/*`, copy to `Movies/`
-- ✂️ **Smart splitting** for FAT32 (> 3.9 GiB):
+- 💾 **Auto-detect** removable drives mounted at `/run/media/$USER/*` or `/media/$USER/*` (internal disks are ignored), copy to `Movies/`
+- ✂️ **Smart splitting** for FAT32 (> 3.9 GiB) — exFAT/NTFS drives get whole files:
   - **MKV** via `mkvmerge --split size:NM` — each part is a standalone playable MKV
   - Other formats — byte-split with the extension preserved (`name.part000.mkv`)
 - 📁 **Flash overview tab**: free space, listed contents, per-file delete, open in file manager

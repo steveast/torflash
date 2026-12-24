@@ -54,11 +54,13 @@ from torflash.config import (
 from torflash.i18n import _t, set_language
 from torflash.helpers import (
     human_bytes, parse_size_text, fmt_time, _result_id, group_movie_parts, MAGNET_HASH_RE,
+    needs_fat32_split,
 )
 from torflash.platform import backend
 from torflash.session.seed_session import SeedSession
 from torflash.session.download_worker import DownloadWorker
 from torflash.workers.copy_worker import CopyWorker
+from torflash.workers.flash_op_worker import FlashOpWorker
 from torflash.workers.search_worker import SearchWorker
 from torflash.workers.meta_fetcher import MetaFetcher
 from torflash.workers.poster_fetcher import PosterFetcher
@@ -90,6 +92,15 @@ class MainWindow(QMainWindow):
         self._flash_copy_active: CopyWorker | None = None  # one flash-copy at a time
         self._flash_copy_queue: list[tuple] = []     # pending copies
         self._pending_copy_worker: CopyWorker | None = None  # library auto-copy
+        self._pending_copy_hash: str | None = None
+        self._pending_copy_title: str = ""
+        # Торренты, чью копию на флешку не повторяем сами: она уже падала
+        # (нет места, флешку выдернули). Сбрасывается, когда флешку вынули,
+        # освободили на ней место или пользователь снова нажал «На флешку».
+        self._flash_copy_blocked: set[str] = set()
+        self._flash_op: FlashOpWorker | None = None  # идёт извлечение/форматирование
+        self._arm_hint: str = ""  # текст подсказки взведённой кнопки (для баннера)
+        self._pending_update: tuple | None = None
         self._updating = False  # flag for update-download reusing progress_box
         # Temporary UI state for the currently displayed progress
         self.dl_phase: str = ""
@@ -161,6 +172,18 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(central)
         root.setContentsMargins(10, 10, 10, 6)
         root.setSpacing(8)
+
+        # Баннер (ошибки/важные сообщения) — над вкладками: раньше он жил в
+        # карточке результата на «Поиске», и с «Флешки» или при пустой выдаче
+        # не было видно ни ошибок, ни подсказок подтверждения.
+        self.banner = QLabel("")
+        self.banner.setObjectName("banner")
+        self.banner.setWordWrap(True)
+        self.banner.setVisible(False)
+        self.banner.setCursor(Qt.PointingHandCursor)
+        self.banner.setToolTip(_t("Нажмите, чтобы скрыть"))
+        self.banner.mousePressEvent = lambda _event: self._hide_banner()
+        root.addWidget(self.banner)
 
         tabs = QTabWidget()
         tabs.addTab(self._build_search_tab(), _t("Поиск"))
@@ -465,6 +488,10 @@ class MainWindow(QMainWindow):
             lambda c: self.settings.setValue("auto_check_updates", c)
         )
         v.addWidget(self.cb_auto_update)
+        # Кнопка дублирует пункт меню трея: без трея обновиться было нечем.
+        self.update_btn = QPushButton(_t("Проверить обновление… (v{})").format(APP_VERSION))
+        self.update_btn.clicked.connect(self._on_update_action)
+        v.addWidget(self.update_btn, 0, Qt.AlignLeft)
 
         # Тема
         theme_row = QHBoxLayout()
@@ -721,6 +748,7 @@ class MainWindow(QMainWindow):
         btn.setProperty("_orig_text", btn.text())
         btn.setText(confirm_text)
         btn.setStyleSheet("background-color: #c62828; color: white; font-weight: bold;")
+        self._arm_hint = hint
         self._show_banner(hint, kind="warn")
         self._flash_arm_timer.start()
         return False
@@ -734,7 +762,11 @@ class MainWindow(QMainWindow):
                 btn.setText(orig)
             btn.setStyleSheet("")
         self._flash_armed_btn = None
-        self._hide_banner()
+        # Прячем только свою подсказку: баннер общий, и поверх неё уже могла
+        # лечь ошибка другой операции.
+        if self._arm_hint and self.banner.text() == self._arm_hint:
+            self._hide_banner()
+        self._arm_hint = ""
 
     # ---------- delete actions ----------
     def _flash_delete_selected(self):
@@ -750,6 +782,7 @@ class MainWindow(QMainWindow):
         ):
             return
         deleted, errors = self._flash_delete_paths(paths)
+        self._flash_copy_blocked.clear()  # место освободилось — копию можно повторить
         self._refresh_flash_tab()
         if errors:
             self._show_banner(_t("Удалено {}, ошибок {}: ").format(deleted, len(errors)) + "; ".join(errors[:3]))
@@ -760,8 +793,10 @@ class MainWindow(QMainWindow):
         if self._active_dls:
             self._show_banner(_t("Идёт загрузка — дождитесь завершения"))
             return
-        if self._flash_copy_active and self._flash_copy_active.isRunning():
+        if self._copy_running():
             self._show_banner(_t("Идёт копирование — дождитесь завершения"))
+            return
+        if self._flash_op is not None:
             return
         mount = backend.find_flash_mount()
         if not mount:
@@ -793,6 +828,7 @@ class MainWindow(QMainWindow):
                     sub.rmdir()
                 except OSError:
                     pass
+        self._flash_copy_blocked.clear()  # место освободилось — копию можно повторить
         self._refresh_flash_tab()
         if errors:
             self._show_banner(_t("Удалено {}, ошибок {}: ").format(deleted, len(errors)) + "; ".join(errors[:3]))
@@ -800,10 +836,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(_t("Удалено все фильмы ({} файлов)").format(deleted), 5000)
 
     def _flash_format(self):
+        if self._flash_op is not None:
+            return
         if self._active_dls:
             self._show_banner(_t("Идёт загрузка — дождитесь завершения перед форматированием"))
             return
-        if self._flash_copy_active and self._flash_copy_active.isRunning():
+        if self._copy_running():
             self._show_banner(_t("Идёт копирование — дождитесь завершения перед форматированием"))
             return
         mount = backend.find_flash_mount()
@@ -823,7 +861,59 @@ class MainWindow(QMainWindow):
             _t("Будут стёрты ВСЕ данные на {} ({}, {}). После форматирования: FAT32, метка «{}». Нажмите ещё раз для подтверждения.").format(device, label, human_bytes(usage.total), label),
         ):
             return
-        res = backend.format_fat32(mount, label)
+        self._start_flash_op(FlashOpWorker.FORMAT, mount, label)
+
+    # ---------- eject / format in background ----------
+
+    def _copy_running(self) -> bool:
+        """Идёт ли сейчас запись на флешку — любым из двух путей (копия сразу
+        после загрузки или отложенная авто-копия из «Моей раздачи»)."""
+        return any(
+            w is not None and w.isRunning()
+            for w in (self._flash_copy_active, self._pending_copy_worker)
+        )
+
+    def _start_flash_op(self, op: str, mount: str, label: str = ""):
+        # parent=self: объект потока живёт, пока поток не завершится, даже
+        # если ссылку из self._flash_op уже убрали.
+        worker = FlashOpWorker(backend, op, mount, label, parent=self)
+        worker.status.connect(self._on_flash_op_status)
+        worker.finished_op.connect(self._on_flash_op_done)
+        worker.finished.connect(worker.deleteLater)
+        self._flash_op = worker
+        for btn in (self.eject_btn, self.flash_eject_btn, self.flash_format_btn):
+            btn.setEnabled(False)
+        self._on_flash_op_status("sync" if op == FlashOpWorker.EJECT else "unmount")
+        worker.start()
+
+    def _on_flash_op_status(self, step: str):
+        text = {
+            "sync": _t("⏏ Синхронизация буферов…"),
+            "unmount": _t("⏏ Размонтирование…"),
+            "poweroff": _t("⏏ Отключение питания устройства…"),
+            "format": _t("Форматирование…"),
+            "remount": _t("Монтирование…"),
+        }.get(step, step)
+        # Без таймаута: шаг может длиться минуты, надпись должна висеть.
+        self.statusBar().showMessage(text)
+
+    def _on_flash_op_done(self, res):
+        worker, self._flash_op = self._flash_op, None
+        for btn in (self.eject_btn, self.flash_eject_btn, self.flash_format_btn):
+            btn.setEnabled(True)
+        self.statusBar().clearMessage()
+        if worker is None:
+            return
+        if worker.op == FlashOpWorker.FORMAT:
+            self._on_format_done(res, worker.label)
+        else:
+            self._on_eject_done(res, worker.mount)
+        self._refresh_flash_tab()
+        self._refresh_flash_info()
+        # Копии, ждавшие конца операции.
+        self._start_next_flash_copy()
+
+    def _on_format_done(self, res, label: str):
         if not res.ok:
             if res.missing_tool:
                 self._show_banner(_t("Утилита не найдена: {}").format(res.message))
@@ -832,6 +922,7 @@ class MainWindow(QMainWindow):
             else:
                 self._show_banner(_t("Ошибка форматирования: ") + res.message)
             return
+        self._flash_copy_blocked.clear()
         if res.step == "remount":
             self._show_banner(
                 _t("Отформатировано, но не удалось примонтировать: ") + res.message,
@@ -842,8 +933,37 @@ class MainWindow(QMainWindow):
                 _t("Флешка отформатирована (FAT32, метка «{}»)").format(label),
                 kind="info",
             )
-        self._refresh_flash_tab()
-        self._refresh_flash_info()
+
+    def _on_eject_done(self, res, mount: str):
+        if not res.ok:
+            if res.step == "detect":
+                self._show_banner(_t("Не удалось определить устройство для {}").format(mount))
+            elif res.missing_tool:
+                self._show_banner(_t("Утилита не найдена: {}").format(res.message))
+            elif res.step == "unmount":
+                msg = _t("Не удалось размонтировать: {}").format(res.message)
+                if res.busy:
+                    msg += "\n" + _t("Держат: {}").format(res.busy)
+                self._show_banner(msg)
+            else:
+                self._show_banner(_t("Ошибка: {}").format(res.message))
+            return
+        if res.step == "poweroff":
+            self._show_banner(
+                _t("Размонтировано, но power-off не сработал: {}. Можно вынимать.").format(res.message),
+                kind="info",
+            )
+        else:
+            self._show_banner(
+                _t("Флешка извлечена ({}) — можно вынимать").format(res.device or mount), kind="info"
+            )
+        # Переходим в режим ~/Storage
+        self.flash_check.blockSignals(True)
+        self.flash_check.setChecked(False)
+        self.flash_check.blockSignals(False)
+        self.dst_dir = str(Path.home() / "Storage")
+        self.dst_edit.setText(self.dst_dir)
+        self.statusBar().showMessage(_t("Флешка безопасно извлечена"), 5000)
 
     def _build_library_detail(self) -> QWidget:
         outer = QScrollArea()
@@ -1100,13 +1220,6 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.flash_btn)
         card_v.addLayout(actions)
 
-        # Inline-баннер (ошибки/важные сообщения)
-        self.banner = QLabel("")
-        self.banner.setVisible(False)
-        self.banner.setWordWrap(True)
-        self.banner.setObjectName("banner")
-        card_v.addWidget(self.banner)
-
         # Прогресс-секция
         self.progress_box = QFrame()
         self.progress_box.setObjectName("progressBox")
@@ -1167,6 +1280,10 @@ class MainWindow(QMainWindow):
     def _build_tray(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = None
+            # Без трея (GNOME без расширения) прятаться некуда.
+            for cb in (self.cb_minimize, self.cb_hidden):
+                cb.setEnabled(False)
+                cb.setToolTip(_t("Системный трей недоступен — при закрытии окна приложение завершается"))
             return
         self._install_tray_icons()
         # KDE Plasma ищет по имени в hicolor; Qt тоже пробует fromTheme
@@ -1192,7 +1309,7 @@ class MainWindow(QMainWindow):
         act_settings.triggered.connect(self.open_settings)
         menu.addAction(act_settings)
         self.act_update = QAction(_t("Проверить обновление… (v{})").format(APP_VERSION), self)
-        self.act_update.triggered.connect(self.check_for_updates)
+        self.act_update.triggered.connect(self._on_update_action)
         menu.addAction(self.act_update)
         menu.addSeparator()
         act_quit = QAction(_t("Выход"), self)
@@ -1273,7 +1390,12 @@ class MainWindow(QMainWindow):
                 )
                 self.settings.setValue("tray_hint_shown", True)
             return
+        # Трея нет или сворачивание выключено: закрытие окна = выход. Раньше
+        # окно закрывалось, а процесс оставался жить без окна и иконки
+        # (приложение не завершается по последнему окну), и повторный запуск
+        # упирался в «TorFlash уже запущен».
         event.accept()
+        self._tray_quit()
 
     def _apply_style(self):
         self.setStyleSheet("""
@@ -1727,71 +1849,21 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(_t("Флешка не обнаружена"), 4000)
 
     def eject_flash(self):
-        if getattr(self, "_ejecting", False):
+        if self._flash_op is not None:
             return
         if self._active_dls:
             self._show_banner(_t("Идёт загрузка — дождитесь завершения перед извлечением"))
             return
-        if self._flash_copy_active and self._flash_copy_active.isRunning():
+        if self._copy_running():
             self._show_banner(_t("Идёт копирование на флешку — дождитесь завершения"))
             return
         mount = backend.find_flash_mount()
         if not mount:
             self._show_banner(_t("Флешка не смонтирована"))
             return
-
-        # Блокируем кнопки на время операции
-        self._ejecting = True
-        self.eject_btn.setEnabled(False)
-        self.flash_eject_btn.setEnabled(False)
-        app = QApplication.instance()
-
-        status_text = {
-            "sync": _t("⏏ Синхронизация буферов…"),
-            "unmount": _t("⏏ Размонтирование…"),
-            "poweroff": _t("⏏ Отключение питания устройства…"),
-        }
-
-        def on_status(step: str):
-            self.statusBar().showMessage(status_text.get(step, step))
-            if app:
-                app.processEvents()
-
-        try:
-            res = backend.eject(mount, on_status=on_status)
-            if not res.ok:
-                if res.step == "detect":
-                    self._show_banner(_t("Не удалось определить устройство для {}").format(mount))
-                elif res.missing_tool:
-                    self._show_banner(_t("Утилита не найдена: {}").format(res.message))
-                elif res.step == "unmount":
-                    msg = _t("Не удалось размонтировать: {}").format(res.message)
-                    if res.busy:
-                        msg += "\n" + _t("Держат: {}").format(res.busy)
-                    self._show_banner(msg)
-                else:
-                    self._show_banner(_t("Ошибка: {}").format(res.message))
-                return
-            if res.step == "poweroff":
-                self._show_banner(
-                    _t("Размонтировано, но power-off не сработал: {}. Можно вынимать.").format(res.message),
-                    kind="info",
-                )
-            else:
-                self._show_banner(
-                    _t("Флешка извлечена ({}) — можно вынимать").format(res.device or mount), kind="info"
-                )
-            # Переходим в режим ~/Storage
-            self.flash_check.blockSignals(True)
-            self.flash_check.setChecked(False)
-            self.flash_check.blockSignals(False)
-            self.dst_dir = str(Path.home() / "Storage")
-            self.dst_edit.setText(self.dst_dir)
-            self.statusBar().showMessage(_t("Флешка безопасно извлечена"), 5000)
-        finally:
-            self._ejecting = False
-            self.eject_btn.setEnabled(True)
-            self.flash_eject_btn.setEnabled(True)
+        # Сама операция — в фоне: размонтирование ждёт записи буферов и после
+        # большой копии длится минуты (итог придёт в _on_eject_done).
+        self._start_flash_op(FlashOpWorker.EJECT, mount)
 
     def stop_all_workers(self, timeout_ms: int = 8000):
         """Останавливает все фоновые потоки перед выходом. DownloadWorker
@@ -1801,6 +1873,8 @@ class MainWindow(QMainWindow):
         dls = [s.worker for s in list(self._active_dls.values()) if getattr(s, "worker", None)]
         copies = [s.copy_worker for s in list(self._active_dls.values()) if getattr(s, "copy_worker", None)]
         copies += [c for c in (self._flash_copy_active, self._pending_copy_worker) if c]
+        # Извлечение/форматирование прервать нельзя — только дождаться.
+        flash_ops = [self._flash_op] if self._flash_op is not None else []
         for w in dls:
             try:
                 w.stop()
@@ -1811,7 +1885,7 @@ class MainWindow(QMainWindow):
                 c.cancel()
             except Exception:
                 pass
-        for t in dls + copies:
+        for t in dls + copies + flash_ops:
             try:
                 if t.isRunning():
                     t.wait(timeout_ms)
@@ -2038,23 +2112,47 @@ class MainWindow(QMainWindow):
         # Start next queued flash copy if any
         self._start_next_flash_copy()
 
+    def _flash_copy_gave_up(self, info_hash: str, err: str):
+        """Копия на флешку не удалась или отменена — решаем, повторять ли.
+
+        Отмена: снимаем отметку «скопировать на флешку», иначе авто-копия из
+        «Моей раздачи» тут же начнёт заново. Ошибка: отметку оставляем, но сами
+        не повторяем (раньше копия перезапускалась каждые 2 секунды), пока
+        флешку не переподключат, не освободят место или не нажмут «На флешку»."""
+        if not info_hash:
+            return
+        if err == _t("Отменено"):
+            self.seed.clear_pending_flash(info_hash)
+        else:
+            self._flash_copy_blocked.add(info_hash)
+
     def _on_copy_failed(self, slot_id: str, err: str):
         slot = self._active_dls.pop(slot_id, None)
         print(f"[copy] failed slot={slot_id[:20]} err={err!r}", flush=True)
         self._flash_copy_active = None
+        if slot:
+            self._flash_copy_gave_up(slot.info_hash, err)
         if err == _t("Отменено"):
             self.statusBar().showMessage(_t("Копирование отменено"), 2500)
         else:
             self._show_banner(
                 _t("Ошибка копирования: {}. Файлы скачаны в ~/Storage, раздача идёт.").format(err)
+                + " " + _t("Повторить — кнопкой «На флешку» во вкладке «Моя раздача».")
             )
         self._sync_detail_buttons()
         # Start next queued flash copy if any
         self._start_next_flash_copy()
 
+    def _flash_chunk_size(self, mount: str) -> int:
+        """Предел размера файла на флешке: 3.9 ГиБ для FAT32, 0 — резать не
+        нужно (exFAT, NTFS, ext4 держат файлы любого размера)."""
+        return FAT32_MAX_PART if needs_fat32_split(backend.flash_fstype(mount)) else 0
+
     def _start_next_flash_copy(self):
         """Start the next queued flash copy, one at a time."""
-        if self._flash_copy_active and self._flash_copy_active.isRunning():
+        # Ждём и авто-копию из «Моей раздачи», и извлечение/форматирование:
+        # два потока, пишущих на одну флешку, раньше могли стартовать разом.
+        if self._copy_running() or self._flash_op is not None:
             return
         if not self._flash_copy_queue:
             return
@@ -2064,24 +2162,38 @@ class MainWindow(QMainWindow):
             # Slot was cancelled/removed — try next
             self._start_next_flash_copy()
             return
-        dst_dir = self.dst_dir
+        # Цель определяем сейчас, а не при клике «Скачать»: за время загрузки
+        # флешку могли извлечь (тогда self.dst_dir уже указывает на ~/Storage).
+        mount = backend.find_flash_mount()
+        if not mount:
+            self._active_dls.pop(slot_id, None)
+            self._show_banner(
+                _t("Загрузка завершена, но флешка не подключена — скопируем, когда она появится."),
+                kind="info",
+            )
+            self._sync_detail_buttons()
+            self._start_next_flash_copy()
+            return
+        dst_dir = str(Path(mount) / "Movies")
         try:
             Path(dst_dir).mkdir(parents=True, exist_ok=True)
         except OSError as e:
             self._active_dls.pop(slot_id, None)
+            self._flash_copy_blocked.add(info_hash)
             self._show_banner(_t("Не удалось создать {}: {}").format(dst_dir, e))
             self._sync_detail_buttons()
             self._start_next_flash_copy()
             return
         if not os.access(dst_dir, os.W_OK):
             self._active_dls.pop(slot_id, None)
+            self._flash_copy_blocked.add(info_hash)
             self._show_banner(_t("Нет прав на запись в {}").format(dst_dir))
             self._sync_detail_buttons()
             self._start_next_flash_copy()
             return
         slot.phase = "copy"
         slot.progress = (0, _t("Подготовка…"))
-        cw = CopyWorker(save_dir, rel_paths, dst_dir, FAT32_MAX_PART)
+        cw = CopyWorker(save_dir, rel_paths, dst_dir, self._flash_chunk_size(mount))
         slot.copy_worker = cw
         self._flash_copy_active = cw
         cw.progress.connect(lambda pct, st, sid=slot_id: self._on_copy_progress(sid, pct, st))
@@ -2185,14 +2297,22 @@ class MainWindow(QMainWindow):
         """Если торрент завершён и помечен pending_flash_copy — копируем на флешку.
 
         Работает и после перезапуска: флаг хранится в library.json."""
-        if self._pending_copy_worker and self._pending_copy_worker.isRunning():
-            return
-        if self._flash_copy_active and self._flash_copy_active.isRunning():
+        if self._copy_running() or self._flash_op is not None or self._flash_copy_queue:
             return
         mount = backend.find_flash_mount()
         if not mount:
+            # Флешку вынули — при следующем подключении пробуем заново.
+            self._flash_copy_blocked.clear()
             return
+        # Торренты, которые сейчас ведёт загрузка со страницы поиска: их копию
+        # запустит _on_dl_done. Без этого по завершении загрузки стартовали
+        # сразу два потока копирования одного и того же торрента.
+        owned = set()
+        for slot in self._active_dls.values():
+            owned.add(slot.info_hash or getattr(slot.worker, "info_hash", ""))
         for r in rows:
+            if r["hash"] in owned or r["hash"] in self._flash_copy_blocked:
+                continue
             if not r["is_seeding"] and r["progress"] < 1.0:
                 continue
             meta = self.seed.library.get(r["hash"], {})
@@ -2211,11 +2331,15 @@ class MainWindow(QMainWindow):
                 Path(target).mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 print(f"[flash] mkdir failed: {e}", flush=True)
+                self._flash_copy_blocked.add(r["hash"])
+                self._show_banner(_t("Не удалось создать {}: {}").format(target, e))
                 return
             print(f"[flash] auto-copy {r['title'][:60]} → {target}", flush=True)
             self._pending_copy_hash = r["hash"]
             self._pending_copy_title = r["title"]
-            self._pending_copy_worker = CopyWorker(meta["save_path"], rel_paths, target, FAT32_MAX_PART)
+            self._pending_copy_worker = CopyWorker(
+                meta["save_path"], rel_paths, target, self._flash_chunk_size(mount)
+            )
             self._pending_copy_worker.progress.connect(self._on_pending_copy_progress)
             self._pending_copy_worker.done.connect(self._on_pending_copy_done)
             self._pending_copy_worker.failed.connect(self._on_pending_copy_failed)
@@ -2236,8 +2360,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(_t("Флешка: {}").format(status), 2500)
 
     def _on_pending_copy_done(self, report: list):
-        hid = getattr(self, "_pending_copy_hash", None)
-        title = getattr(self, "_pending_copy_title", "")[:80]
+        hid = self._pending_copy_hash
+        title = self._pending_copy_title[:80]
         if hid:
             self.seed.clear_pending_flash(hid)
         self._pending_copy_hash = None
@@ -2246,14 +2370,28 @@ class MainWindow(QMainWindow):
             self.lib_copy_box.setVisible(False)
         self.statusBar().showMessage(_t("Скопировано на флешку"), 5000)
         self._notify(_t("Скопировано на флешку"), title)
+        # Копии со страницы поиска, ждавшие своей очереди.
+        self._start_next_flash_copy()
 
     def _on_pending_copy_failed(self, err: str):
+        hid = self._pending_copy_hash
+        title = self._pending_copy_title[:60]
         self._pending_copy_hash = None
         self._pending_copy_worker = None
         if hasattr(self, "lib_copy_box"):
             self.lib_copy_box.setVisible(False)
-        if err != _t("Отменено"):
-            self.statusBar().showMessage(_t("Не удалось скопировать на флешку: {}").format(err), 5000)
+        print(f"[flash] auto-copy failed hash={(hid or '')[:8]} err={err!r}", flush=True)
+        self._flash_copy_gave_up(hid or "", err)
+        if err == _t("Отменено"):
+            self.statusBar().showMessage(_t("Копирование отменено"), 2500)
+        else:
+            # Баннер, а не статус-бар на 5 секунд: ошибку «нет места» иначе
+            # легко не заметить, а сами мы копию больше не повторяем.
+            self._show_banner(
+                _t("Не удалось скопировать на флешку «{}»: {}").format(title, err)
+                + " " + _t("Повторить — кнопкой «На флешку» во вкладке «Моя раздача».")
+            )
+        self._start_next_flash_copy()
 
     def _cancel_pending_copy(self):
         if self._pending_copy_worker and self._pending_copy_worker.isRunning():
@@ -2266,7 +2404,11 @@ class MainWindow(QMainWindow):
         size_item = _SortableItem(human_bytes(r["size"]) if r["size"] else "?", r["size"])
 
         pct = int(r["progress"] * 100)
-        if r["is_seeding"] or pct == 100:
+        if r.get("error"):
+            prog_text = _t("ошибка")
+        elif r.get("paused"):
+            prog_text = _t("пауза")
+        elif r["is_seeding"] or pct == 100:
             prog_text = _t("раздача")
         elif r["has_metadata"]:
             prog_text = f"{r['state']} {pct}%"
@@ -2350,14 +2492,13 @@ class MainWindow(QMainWindow):
         self.lib_detail_card.setVisible(True)
 
         st = h.status()
-        paused = bool(getattr(st, "paused", False)) or bool(getattr(st, "auto_managed", True)) is False and bool(getattr(st, "paused", False))
-        try:
-            paused = bool(st.paused)
-        except AttributeError:
-            paused = False
+        paused = s["paused"]
+        error = s["error"]
 
         self.lib_title.setText(s["title"])
-        if paused:
+        if error:
+            status = _t("Ошибка: {}").format(error)
+        elif paused:
             status = _t("На паузе")
         elif s["is_seeding"]:
             status = _t("Раздаётся")
@@ -2409,13 +2550,14 @@ class MainWindow(QMainWindow):
         self.lib_progress_bar.style().polish(self.lib_progress_bar)
 
         style = self.style()
-        if paused:
+        if paused or error:
             self.lib_pause_btn.setText(_t("Возобновить"))
             self.lib_pause_btn.setIcon(themed_icon("media-playback-start", style, QStyle.SP_MediaPlay))
         else:
             self.lib_pause_btn.setText(_t("Пауза"))
             self.lib_pause_btn.setIcon(themed_icon("media-playback-pause", style, QStyle.SP_MediaPause))
-        self.lib_flash_btn_panel.setEnabled(not pending)
+        # Неудавшуюся копию можно запустить заново этой же кнопкой.
+        self.lib_flash_btn_panel.setEnabled(not pending or hid in self._flash_copy_blocked)
 
     def _update_media_info(self, hid: str, handle, s: dict):
         if not s.get("has_metadata"):
@@ -2486,16 +2628,12 @@ class MainWindow(QMainWindow):
         hid = self._selected_lib_hash()
         if not hid:
             return
-        h = self.seed.handles.get(hid)
-        if not h:
-            return
-        try:
-            if h.status().paused:
-                h.resume()
-            else:
-                h.pause()
-        except AttributeError:
-            pass
+        # status().paused в libtorrent 2.1 убрали, а простое pause() отменял
+        # менеджер очереди — оба случая закрыты в SeedSession.
+        if self.seed.is_paused(hid) or self.seed.torrent_error(hid):
+            self.seed.resume(hid)
+        else:
+            self.seed.pause(hid)
         self._refresh_lib_detail()
 
     def _lib_force_recheck(self):
@@ -2522,6 +2660,7 @@ class MainWindow(QMainWindow):
         if hid not in self.seed.library:
             return
         self.seed.set_pending_flash(hid, True)
+        self._flash_copy_blocked.discard(hid)  # явная просьба повторить
         self.statusBar().showMessage(
             _t("Запланировано — скопируем при появлении флешки"), 4000
         )
@@ -2552,14 +2691,21 @@ class MainWindow(QMainWindow):
         self.update_checker.failed.connect(self._on_update_check_failed)
         self.update_checker.start()
 
+    def _on_update_action(self):
+        """Пункт меню трея и кнопка в «Настройках»: проверить обновление, а
+        когда оно найдено — установить."""
+        if self._pending_update:
+            self._install_pending_update()
+        else:
+            self.check_for_updates()
+
     def _on_update_found(self, version: str, url: str, asset_name: str,
                          sha256_url: str = "", minisig_url: str = ""):
         self._pending_update = (version, url, asset_name, sha256_url, minisig_url)
         self._show_banner(
-            _t("Доступна версия v{} (сейчас v{}). Нажмите ⏏ для обновления → автозамена бинарника и перезапуск.").format(version, APP_VERSION),
+            _t("Доступна версия v{} (сейчас v{}). Установить: «Настройки» → «Установить обновление» или меню значка в трее. Бинарник заменится, приложение перезапустится.").format(version, APP_VERSION),
             kind="info",
         )
-        # Используем кнопку eject_btn временно? Лучше отдельную. Покажем уведомление трея.
         if self.tray:
             self.tray.showMessage(
                 APP_NAME,
@@ -2567,16 +2713,15 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.Information,
                 6000,
             )
-        # Меняем пункт меню на «Установить обновление v…»
-        self.act_update.setText(_t("Установить обновление v{}").format(version))
-        try:
-            self.act_update.triggered.disconnect()
-        except TypeError:
-            pass
-        self.act_update.triggered.connect(self._install_pending_update)
+        # Пункт меню (его нет, когда нет трея) и кнопка в «Настройках»
+        # превращаются в «Установить обновление v…».
+        text = _t("Установить обновление v{}").format(version)
+        if self.tray:
+            self.act_update.setText(text)
+        self.update_btn.setText(text)
 
     def _install_pending_update(self):
-        if not getattr(self, "_pending_update", None):
+        if not self._pending_update:
             return
         if not getattr(sys, "frozen", False):
             self._show_banner(
@@ -2620,7 +2765,10 @@ class MainWindow(QMainWindow):
             # Linux/macOS: заменяет бинарник и делает execv (сюда не вернётся).
             # Windows: запускает отложенный хелпер замены и возвращается.
             backend.install_update(new_path, current, sys.argv[1:])
-        except OSError as e:
+        except (OSError, ValueError) as e:
+            # Приложение остаётся работать — возвращаем значок в трей.
+            if self.tray:
+                self.tray.show()
             self._show_banner(_t("Не удалось заменить бинарник: {}").format(e))
             return
         # Достижимо только на Windows: завершаем процесс, чтобы хелпер заменил .exe.

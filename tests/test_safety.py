@@ -1,6 +1,6 @@
 """Тесты исправлений безопасности и корректности (v1.9.0).
 
-Покрывают: path-traversal containment, выбор флешки, разбор версий,
+Покрывают: path-traversal containment, поиск томов пользователя, разбор версий,
 группировку частей фильма, проверку контрольной суммы обновления,
 работоспособность CLI. PyQt5 замокан в conftest.py.
 
@@ -39,24 +39,43 @@ class TestSafeJoin:
         assert dst == (tmp_path.resolve() / "movie.mkv")
 
 
-class TestDetectFlashMount:
+class TestUserMountDirs:
     def test_missing_base(self, tmp_path):
-        from torflash.helpers import detect_flash_mount
-        assert detect_flash_mount(str(tmp_path / "nope")) is None
+        from torflash.helpers import user_mount_dirs
+        assert user_mount_dirs([str(tmp_path / "nope")]) == []
 
     def test_empty_base(self, tmp_path):
-        from torflash.helpers import detect_flash_mount
-        assert detect_flash_mount(str(tmp_path)) is None
+        from torflash.helpers import user_mount_dirs
+        assert user_mount_dirs([str(tmp_path)]) == []
 
     def test_writable_child_found(self, tmp_path):
-        from torflash.helpers import detect_flash_mount
+        from torflash.helpers import user_mount_dirs
         (tmp_path / "FLASH").mkdir()
-        assert detect_flash_mount(str(tmp_path)) == str(tmp_path / "FLASH")
+        assert user_mount_dirs([str(tmp_path)]) == [str(tmp_path / "FLASH")]
 
     def test_ignores_files(self, tmp_path):
-        from torflash.helpers import detect_flash_mount
+        from torflash.helpers import user_mount_dirs
         (tmp_path / "afile").write_text("x")
-        assert detect_flash_mount(str(tmp_path)) is None
+        assert user_mount_dirs([str(tmp_path)]) == []
+
+    def test_scans_every_base_in_stable_order(self, tmp_path):
+        # /run/media/<user> (Arch, Fedora) и /media/<user> (Debian, Ubuntu).
+        from torflash.helpers import user_mount_dirs
+        run_media, media = tmp_path / "run-media", tmp_path / "media"
+        (run_media / "B").mkdir(parents=True)
+        (run_media / "A").mkdir()
+        (media / "UBUNTU").mkdir(parents=True)
+        assert user_mount_dirs([str(run_media), str(media)]) == [
+            str(run_media / "A"), str(run_media / "B"), str(media / "UBUNTU"),
+        ]
+
+    def test_default_bases_cover_debian_layout(self, monkeypatch):
+        from torflash import helpers
+        seen = []
+        monkeypatch.setattr(helpers, "_current_user", lambda: "alice")
+        monkeypatch.setattr(helpers.Path, "iterdir", lambda self: seen.append(str(self)) or iter(()))
+        helpers.user_mount_dirs()
+        assert seen == ["/run/media/alice", "/media/alice"]
 
 
 class TestVersionTuple:

@@ -1,11 +1,14 @@
-"""Linux-бэкенд: udisks2 (udisksctl) + findmnt/lsblk/lsof, XDG-автозапуск.
+"""Linux-бэкенд: udisks2 + findmnt/lsblk/lsof, XDG-автозапуск.
 
-Поведение перенесено из прежнего main_window/helpers без изменений: флешки
-ищутся под /run/media/<user>, форматирование и извлечение идут через udisksctl,
-автозапуск — через ~/.config/autostart/*.desktop."""
+Флешка — том на съёмном (или hotplug) устройстве, смонтированный udisks2 под
+/run/media/<user> либо /media/<user>. Размонтирование, монтирование и снятие
+питания идут через udisksctl; форматирование — через D-Bus-метод
+org.freedesktop.UDisks2.Block.Format (у udisksctl команды format нет).
+Автозапуск — через ~/.config/autostart/*.desktop."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -13,8 +16,12 @@ import sys
 from pathlib import Path
 
 from .. import config
-from ..helpers import detect_flash_mount
+from ..helpers import fat32_label, pick_flash_mount, removable_mounts, user_mount_dirs
 from .base import OpResult, PlatformBackend, StatusCallback
+
+
+# mkfs.vfat на большой флешке и последующая запись таблиц — десятки секунд.
+FORMAT_TIMEOUT_S = 300
 
 
 class LinuxBackend(PlatformBackend):
@@ -22,10 +29,39 @@ class LinuxBackend(PlatformBackend):
 
     AUTOSTART_FILE = Path.home() / ".config" / "autostart" / "TorFlash.desktop"
 
+    def __init__(self):
+        # (набор смонтированных каталогов, выбранная флешка). UI спрашивает о
+        # флешке каждые 2 с — lsblk запускаем, только когда набор изменился.
+        self._flash_cache: "tuple[tuple[str, ...], str | None] | None" = None
+
     # --- сменный носитель: чтение ---
 
     def find_flash_mount(self) -> "str | None":
-        return detect_flash_mount()
+        candidates = user_mount_dirs()
+        if not candidates:
+            self._flash_cache = None
+            return None
+        key = tuple(candidates)
+        if self._flash_cache is not None and self._flash_cache[0] == key:
+            return self._flash_cache[1]
+        chosen = pick_flash_mount(candidates, self._removable_mounts())
+        self._flash_cache = (key, chosen)
+        return chosen
+
+    @staticmethod
+    def _removable_mounts() -> "dict[str, int] | None":
+        """Точки монтирования на съёмных устройствах (см. helpers.removable_mounts).
+        None — lsblk недоступен или вернул мусор."""
+        try:
+            out = subprocess.run(
+                ["lsblk", "-J", "-o", "NAME,MOUNTPOINT,RM,HOTPLUG"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if out.returncode != 0:
+                return None
+            return removable_mounts(json.loads(out.stdout))
+        except (subprocess.SubprocessError, OSError, ValueError):
+            return None
 
     def flash_device(self, mount: str) -> "str | None":
         """Узел устройства смонтированной папки через findmnt."""
@@ -45,7 +81,8 @@ class LinuxBackend(PlatformBackend):
     def flash_fstype(self, mount: str) -> str:
         try:
             return subprocess.run(
-                ["findmnt", "-no", "FSTYPE", mount],
+                # -T: путь не обязан быть точкой монтирования (подпапка Movies).
+                ["findmnt", "-no", "FSTYPE", "-T", mount],
                 capture_output=True, text=True, check=True, timeout=2,
             ).stdout.strip()
         except (subprocess.SubprocessError, OSError):
@@ -87,40 +124,117 @@ class LinuxBackend(PlatformBackend):
 
     # --- сменный носитель: операции ---
 
+    @staticmethod
+    def _sync(mount: str, timeout: int) -> None:
+        """Сброс буферов только этой ФС. Таймаут и ошибки не фатальны: unmount
+        ниже сам дождётся записи, а глобальный sync мог бы упереться в чужой
+        медленный диск."""
+        try:
+            subprocess.run(["sync", "-f", mount], check=False, timeout=timeout,
+                           capture_output=True)
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    @staticmethod
+    def _udisksctl(action: str, device: str, timeout: int):
+        return subprocess.run(
+            ["udisksctl", action, "-b", device],
+            capture_output=True, text=True, timeout=timeout,
+        )
+
+    @staticmethod
+    def _udisks_object_path(device: str) -> str:
+        """D-Bus-путь блочного устройства в UDisks2: имя узла, где всё, кроме
+        латиницы и цифр, заменено на _XX (dm-0 → dm_2d0)."""
+        name = os.path.basename(os.path.realpath(device))
+        escaped = "".join(c if c.isascii() and c.isalnum() else f"_{ord(c):02x}"
+                          for c in name)
+        return f"/org/freedesktop/UDisks2/block_devices/{escaped}"
+
+    def _udisks_format(self, device: str, label: str) -> "tuple[bool, str]":
+        """Форматирует device в FAT32 методом UDisks2 Block.Format.
+
+        Прав root не нужно: polkit разрешает активному пользователю
+        форматировать съёмные носители. Возвращает (успех, текст ошибки)."""
+        obj_path = self._udisks_object_path(device)
+        try:
+            return self._format_via_qtdbus(obj_path, label)
+        except ImportError:
+            # QtDBus в поставке нет (сборка без него) — тот же вызов утилитой.
+            return self._format_via_gdbus(obj_path, label)
+
+    @staticmethod
+    def _format_via_qtdbus(obj_path: str, label: str) -> "tuple[bool, str]":
+        from PyQt5.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+
+        bus = QDBusConnection.systemBus()
+        if not bus.isConnected():
+            return False, "system D-Bus is not available"
+        iface = QDBusInterface(
+            "org.freedesktop.UDisks2", obj_path, "org.freedesktop.UDisks2.Block", bus,
+        )
+        if not iface.isValid():
+            return False, iface.lastError().message() or "UDisks2 is not available"
+        iface.setTimeout(FORMAT_TIMEOUT_S * 1000)
+        reply = iface.call("Format", "vfat", {
+            "label": label,
+            # Раздел был exFAT/NTFS (тип 0x07) — выставить тип под FAT32, иначе
+            # часть телевизоров и Windows не увидят том.
+            "update-partition-type": True,
+        })
+        if reply.type() == QDBusMessage.ErrorMessage:
+            return False, reply.errorMessage()
+        return True, ""
+
+    @staticmethod
+    def _format_via_gdbus(obj_path: str, label: str) -> "tuple[bool, str]":
+        # label уже прошёл fat32_label(): только A-Z, 0-9, пробел, «_», «-»,
+        # так что в текстовой записи GVariant экранировать нечего.
+        options = f"{{'label': <'{label}'>, 'update-partition-type': <true>}}"
+        try:
+            res = subprocess.run(
+                ["gdbus", "call", "--system", "--timeout", str(FORMAT_TIMEOUT_S),
+                 "--dest", "org.freedesktop.UDisks2", "--object-path", obj_path,
+                 "--method", "org.freedesktop.UDisks2.Block.Format", "vfat", options],
+                capture_output=True, text=True, timeout=FORMAT_TIMEOUT_S + 20,
+            )
+        except FileNotFoundError:
+            return False, "neither QtDBus nor gdbus is available"
+        except subprocess.SubprocessError as e:
+            return False, str(e)
+        if res.returncode != 0:
+            return False, (res.stderr or res.stdout).strip()
+        return True, ""
+
     def format_fat32(self, mount: str, label: str,
                      on_status: StatusCallback = None) -> OpResult:
         device = self.flash_device(mount)
         if not device:
             return OpResult(ok=False, step="detect")
         try:
-            subprocess.run(["sync"], check=False, timeout=10)
+            self._sync(mount, timeout=30)
             if on_status:
                 on_status("unmount")
-            um = subprocess.run(
-                ["udisksctl", "unmount", "-b", device],
-                capture_output=True, text=True, timeout=15,
-            )
+            um = self._udisksctl("unmount", device, timeout=60)
             if um.returncode != 0:
                 return OpResult(ok=False, step="unmount",
                                 message=(um.stderr or um.stdout).strip(),
                                 device=device)
+            self._flash_cache = None
             if on_status:
                 on_status("format")
-            fmt = subprocess.run(
-                ["udisksctl", "format", "-b", device,
-                 "--type", "vfat", "--label", label, "--no-user-interaction"],
-                capture_output=True, text=True, timeout=120,
-            )
-            if fmt.returncode != 0:
-                return OpResult(ok=False, step="format",
-                                message=(fmt.stderr or fmt.stdout).strip(),
-                                device=device)
+            ok, err = self._udisks_format(device, fat32_label(label))
+            if not ok:
+                # Не оставляем том размонтированным: иначе флешка «пропадает»
+                # из приложения, хотя данные на ней целы.
+                try:
+                    self._udisksctl("mount", device, timeout=15)
+                except subprocess.SubprocessError:
+                    pass
+                return OpResult(ok=False, step="format", message=err, device=device)
             if on_status:
                 on_status("remount")
-            mnt = subprocess.run(
-                ["udisksctl", "mount", "-b", device],
-                capture_output=True, text=True, timeout=15,
-            )
+            mnt = self._udisksctl("mount", device, timeout=15)
             if mnt.returncode != 0:
                 return OpResult(ok=True, step="remount",
                                 message=(mnt.stderr or mnt.stdout).strip(),
@@ -139,25 +253,23 @@ class LinuxBackend(PlatformBackend):
         try:
             if on_status:
                 on_status("sync")
-            subprocess.run(["sync"], check=False, timeout=15)
+            self._sync(mount, timeout=300)
 
             if on_status:
                 on_status("unmount")
-            um = subprocess.run(
-                ["udisksctl", "unmount", "-b", device],
-                capture_output=True, text=True, timeout=20,
-            )
+            # Размонтирование само дожидается записи буферов — на медленной
+            # флешке после большой копии это минуты, поэтому таймаут щедрый
+            # (вызов идёт из фонового потока, окно не блокируется).
+            um = self._udisksctl("unmount", device, timeout=300)
             if um.returncode != 0:
                 return OpResult(ok=False, step="unmount",
                                 message=(um.stderr or um.stdout).strip(),
                                 busy=self._busy_processes(mount), device=device)
+            self._flash_cache = None
 
             if on_status:
                 on_status("poweroff")
-            poff = subprocess.run(
-                ["udisksctl", "power-off", "-b", parent],
-                capture_output=True, text=True, timeout=20,
-            )
+            poff = self._udisksctl("power-off", parent, timeout=30)
             if poff.returncode != 0:
                 # Размонтировано, но питание не сняли — вынимать всё равно безопасно.
                 return OpResult(ok=True, step="poweroff",
@@ -217,4 +329,9 @@ class LinuxBackend(PlatformBackend):
         # Замена inode запущенного ELF допустима — заменяем и перезапускаемся.
         os.replace(new_path, current_exe)
         os.chmod(current_exe, 0o755)
+        # Без этого загрузчик PyInstaller нового бинарника видит унаследованные
+        # _PYI_*-переменные, считает себя дочерним процессом старого и берёт
+        # ЕГО распакованный каталог: новый код запускался на библиотеках и
+        # ресурсах прежней версии до следующего ручного перезапуска.
+        os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         os.execv(current_exe, [current_exe] + list(argv))
