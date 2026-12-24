@@ -2,8 +2,8 @@
 
 All notable changes to TorFlash are documented here.
 
-## [Unreleased]
-Smaller fixes from the same review.
+## [1.11.3] — 2026-12-24
+Smaller fixes from the same review as 1.11.2.
 
 Search
 - The magnet link found on the page of an NNM-Club or RuTracker torrent is
